@@ -1,6 +1,7 @@
 """In-process tests of shared cache publication and its HTTP consumers."""
 
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -125,3 +126,100 @@ def test_periodic_refresh_publishes_without_a_health_request(cached_household, m
             assert monotonic() < deadline
             sleep(0.01)
         assert all(not device.calls for device in cached_household.devices.values())
+
+
+def test_simultaneous_refreshes_share_one_snapshot(cached_household, monkeypatch):
+    svc = cached_household.service
+    library = cached_household.devices["living_room"].music_library
+    ready = Barrier(3)
+    fetching = Event()
+    release = Event()
+    original = library.get_sonos_favorites
+
+    def fetch_favorites():
+        fetching.set()
+        assert release.wait(2)
+        return original()
+
+    def refresh():
+        ready.wait(2)
+        return svc.refresh_household_cache()
+
+    monkeypatch.setattr(library, "get_sonos_favorites", fetch_favorites)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refresh)
+        second = pool.submit(refresh)
+        ready.wait(2)
+        try:
+            assert fetching.wait(2)
+            assert not first.done() and not second.done()
+            # Keep the first pass open so the other caller can join it.
+            assert not release.wait(0.05)
+        finally:
+            release.set()
+        assert first.result(timeout=2) is second.result(timeout=2)
+    assert library.fetch_count == len(cached_household.scans) == 1
+
+
+def test_explicit_health_refresh_joins_active_refresh(cached_household, monkeypatch):
+    library = cached_household.devices["living_room"].music_library
+    fetching = Event()
+    release = Event()
+    extra_refresh = Event()
+    original = library.get_sonos_favorites
+
+    def fetch_favorites():
+        if library.fetch_count == 1:
+            fetching.set()
+            assert release.wait(2)
+        elif library.fetch_count > 1:
+            extra_refresh.set()
+        return original()
+
+    monkeypatch.setattr(library, "get_sonos_favorites", fetch_favorites)
+    ollama = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"models": []})))
+    app = create_app(cached_household.settings, service=cached_household.service,
+                     ollama_client=ollama, enable_warmup=False)
+
+    with TestClient(app) as client:
+        assert client.get("/health?refresh=true").status_code == 200
+        try:
+            assert fetching.wait(2)
+            for _ in range(3):
+                assert client.get("/health?refresh=true").status_code == 200
+        finally:
+            release.set()
+        assert not extra_refresh.wait(0.15)
+    assert library.fetch_count == 2
+
+
+def test_health_marks_retained_rooms_stale_after_discovery_fails(cached_household):
+    ollama = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"models": [{"name": "qwen2.5:3b"}]}),
+    ))
+    app = create_app(cached_household.settings, service=cached_household.service,
+                     ollama_client=ollama, enable_warmup=False)
+    with TestClient(app) as client:
+        assert client.get("/health?strict=true").status_code == 200
+        cached_household.devices.clear()
+        cached_household.service.refresh_household_cache()
+        resp = client.get("/health?strict=true")
+        assert resp.status_code == 503
+        assert resp.json()["cache"]["cached_rooms"] == ["bedroom", "kids_room", "living_room"]
+        assert resp.json()["status"] == "degraded"
+
+
+def test_refresh_keeps_existing_group_if_coordinator_read_fails(cached_household, monkeypatch):
+    svc = cached_household.service
+    kids = cached_household.devices["kids_room"]
+    kids.join(cached_household.devices["living_room"])
+    established = svc.refresh_household_cache()
+    original = type(kids).__getattribute__
+
+    def get_attribute(speaker, name):
+        if speaker is kids and name == "group":
+            raise OSError("temporarily unreachable")
+        return original(speaker, name)
+
+    monkeypatch.setattr(type(kids), "__getattribute__", get_attribute)
+    assert svc.refresh_household_cache().groups == established.groups

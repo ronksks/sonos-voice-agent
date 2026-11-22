@@ -11,4 +11,3 @@ A background worker publishes a household snapshot at startup and every 60 secon
 Media resolution tries exact, fuzzy and phonetic, then semantic matches. An automatic clean media miss gets one recovery attempt in the same room. A spoken request for a specific source is honored. Voice confirmations use display names, while existing MCP action schemas still include their typed state. Sonos execution continues to honor volume guardrails and group coordination.
 
 The keep-alive defaults to 24 hours and is configurable for the shared 6 GB GPU. Verification uses fake Sonos devices, mock HTTP responses, and outbound transport guards. Parser latency is measured locally. The sub-500-ms inference and sub-second end-to-end goals depend on the deployed GPU and speaker network.
-

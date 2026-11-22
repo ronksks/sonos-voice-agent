@@ -141,4 +141,3 @@ class FavoriteCatalog:
             if title := self._alias_target(target, excluded):
                 return title
         return None
-

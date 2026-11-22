@@ -234,7 +234,6 @@ _MEDIA_ROOM_SEPARATOR = re.compile(r"\s+(?:(?:in|on)\s+|ב(?=[א-ת]))", re.IGNO
 _ROOM_PREPOSITION = re.compile(r"^(?:(?:in|on|for|to|from)\s+)", re.IGNORECASE)
 _ROOM_WORDS = re.compile(r"(?:the\s+|את\s+)?([\w -]+)$", re.IGNORECASE)
 _ROOM_BOUNDARY = re.compile(r"\b(?:and|then|also|if|when|unless|וגם|ואז|אם|כאשר)\b|[,;]", re.IGNORECASE)
-_MEDIA_SOURCE = re.compile(r"\b(?:apple music|on sonos|sonos favorites|אפל מיוזיק)\b", re.IGNORECASE)
 _COMPOUND_ACTION = re.compile(
     r"(?:[,;]\s*|\b(?:and then|then|and|also|ואז|וגם)\s+)"
     r"(?:please\s+)?(?:play|put on|pause|stop|mute|unmute|next|previous|skip|set|group|ungroup|turn|"
@@ -279,10 +278,6 @@ def _room_reference(raw: str, aliases: Mapping[str, str], *, allow_unknown: bool
     return normalized if allow_unknown else None
 
 
-def _unqualified_play(query: str) -> bool:
-    return not (_MEDIA_SOURCE.search(query) or _COMPOUND_ACTION.search(query))
-
-
 def _play_fast_path(
     query: str, default_room: str, aliases: Mapping[str, str], catalog: FavoriteCatalog
 ) -> Optional[VoiceAction]:
@@ -291,9 +286,11 @@ def _play_fast_path(
         return VoiceAction(tool="play", source="resume", room=default_room)
     if title := catalog.exact(query):
         return VoiceAction(tool="play", source="favorite", room=default_room, query=title)
-    if not _unqualified_play(query):
+    if _APPLE_MUSIC_SOURCE.search(query) or _COMPOUND_ACTION.search(query):
         return None
-    if room := _room_reference(query, aliases):
+    source_qualified = bool(_FAVORITES_SOURCE.search(query))
+    query = _FAVORITES_SOURCE.sub("", query).strip()
+    if not source_qualified and (room := _room_reference(query, aliases)):
         return VoiceAction(tool="play", source="resume", room=room)
 
     # Prefer explicit known room suffixes while keeping room words inside the title.
@@ -308,7 +305,7 @@ def _play_fast_path(
         # A saved title followed by an unknown room should report the invalid target.
         if (title := catalog.resolve(media)) and (room := _room_reference(room_text, aliases, allow_unknown=True)):
             return VoiceAction(tool="play", source="favorite", room=room, query=title)
-    if _ROOM_PREPOSITION.match(query):
+    if not source_qualified and _ROOM_PREPOSITION.match(query):
         if room := _room_reference(query, aliases, allow_unknown=True):
             return VoiceAction(tool="play", source="resume", room=room)
     if title := catalog.resolve(query):
@@ -327,9 +324,9 @@ def _fast_path_parse(
     aliases = _room_alias_index(tuple(known_rooms), tuple(settings.room_synonyms.items()))
 
     def action_room(text: Optional[str]) -> Optional[str]:
-        if not text:
+        if not text or text.casefold() in ("now", "please", "עכשיו", "בבקשה"):
             return settings.default_room
-        return _room_reference(text, aliases, allow_unknown=bool(_ROOM_PREPOSITION.match(text)))
+        return _room_reference(text, aliases, allow_unknown=True)
 
     if play := _PLAY_PREFIX_RE.match(cmd):
         action = _play_fast_path(
@@ -339,8 +336,8 @@ def _fast_path_parse(
     if group := _GROUP_COMMAND.match(cmd):
         rooms = _GROUP_SEPARATOR.split(group[1], maxsplit=1)
         if len(rooms) == 2:
-            member = _room_reference(rooms[0], aliases)
-            target = _room_reference(rooms[1], aliases)
+            member = _room_reference(rooms[0], aliases, allow_unknown=True)
+            target = _room_reference(rooms[1], aliases, allow_unknown=True)
             if member and target and member != target:
                 return [VoiceAction(tool="group", room=member, target_room=target)]
         return None
@@ -430,11 +427,7 @@ def fallback_keyword_parse(command: str, settings: Settings, known_rooms: List[s
         return [VoiceAction(tool="select_source", room=room, source="line_in")]
 
     if _match_any_word(cmd, ("group", "join", "חבר", "תאחד")):
-        if len(detected_rooms) >= 2:
-            return [VoiceAction(tool="group", room=detected_rooms[0], target_room=detected_rooms[1])]
-        others = [r for r in known_rooms if r != room]
-        target = settings.default_room if settings.default_room != room else (others[0] if others else settings.default_room)
-        return [VoiceAction(tool="group", room=room, target_room=target)]
+        return _fast_path_parse(normalized_cmd, settings, known_rooms) or []
 
     cleaned = _strip_room_and_play_tokens(normalized_cmd, settings, known_rooms)
     if not cleaned:
@@ -748,7 +741,7 @@ def create_app(
     def _active_service() -> SonosService:
         return service if service is not None else get_service()
 
-    async def _warmup_ollama(client: httpx.AsyncClient) -> None:
+    async def _warmup_ollama(client: httpx.AsyncClient) -> bool:
         try:
             payload = {
                 "model": cfg.ollama_model,
@@ -766,10 +759,11 @@ def create_app(
                     cfg.ollama_keep_alive,
                     cfg.ollama_think,
                 )
-            else:
-                logger.warning("Ollama pre-warm returned HTTP %s.", resp.status_code)
+                return True
+            logger.warning("Ollama pre-warm returned HTTP %s.", resp.status_code)
         except Exception as exc:
-            logger.warning("Ollama pre-warm skipped (%s); keyword fallback active until ready.", exc)
+            logger.warning("Ollama pre-warm skipped (%s)", type(exc).__name__)
+        return False
 
     def _known_voice_rooms(snapshot: HouseholdSnapshot) -> List[str]:
         return sorted(set(cfg.speaker_ips) | set(snapshot.devices) | {cfg.default_room})
@@ -793,9 +787,21 @@ def create_app(
             fastapi_app.state.voice_prompt = (snapshot, _system_prompt(snapshot, fastapi_app.state.scenes))
 
         async def refresh_ollama() -> None:
-            fastapi_app.state.ollama_status = await _check_ollama_status(client)
+            previous = fastapi_app.state.ollama_status
+            info = await _check_ollama_status(client)
+            fastapi_app.state.ollama_status = info
+            warmup = fastapi_app.state.warmup_task
+            if (
+                warmup is not None and warmup.done() and info["model_available"]
+                and (not warmup.result() or (previous is not None and not previous["model_available"]))
+            ):
+                fastapi_app.state.warmup_task = asyncio.create_task(_warmup_ollama(client), name="ollama-warmup")
 
-        await asyncio.gather(refresh_sonos(), refresh_ollama())
+        fastapi_app.state.refresh_in_progress = True
+        try:
+            await asyncio.gather(refresh_sonos(), refresh_ollama())
+        finally:
+            fastapi_app.state.refresh_in_progress = False
 
     async def refresh_in_background(fastapi_app: FastAPI, client: httpx.AsyncClient) -> None:
         refresh_requested = fastapi_app.state.refresh_requested
@@ -830,15 +836,19 @@ def create_app(
         fastapi_app.state.settings = cfg
 
         fastapi_app.state.refresh_requested = asyncio.Event()
-        tasks = []
-        if enable_warmup:
-            tasks.append(asyncio.create_task(_warmup_ollama(client), name="ollama-warmup"))
+        fastapi_app.state.ollama_status = None
+        fastapi_app.state.warmup_task = (
+            asyncio.create_task(_warmup_ollama(client), name="ollama-warmup")
+            if enable_warmup and cfg.ollama_keep_alive != 0 else None
+        )
+        refresh_task = None
         try:
             await refresh_context(fastapi_app, client)
-            tasks.append(asyncio.create_task(refresh_in_background(fastapi_app, client), name="household-refresh"))
+            refresh_task = asyncio.create_task(refresh_in_background(fastapi_app, client), name="household-refresh")
             async with mcp_server_module.mcp.session_manager.run():
                 yield
         finally:
+            tasks = [task for task in (refresh_task, fastapi_app.state.warmup_task) if task is not None]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -901,7 +911,7 @@ def create_app(
         refresh: bool = Query(default=False),
     ):
         svc = _active_service()
-        if refresh:
+        if refresh and not fastapi_app.state.refresh_in_progress:
             fastapi_app.state.refresh_requested.set()
         snapshot = svc.household_snapshot
         ollama_info = fastapi_app.state.ollama_status
@@ -916,6 +926,8 @@ def create_app(
         issues: List[str] = []
         if not speakers:
             issues.append("No Sonos speakers discovered or configured.")
+        elif not svc.household_discovery_ok:
+            issues.append("The latest Sonos discovery failed. Cached rooms may be offline.")
         if not ollama_info["ollama_reachable"]:
             issues.append("Ollama is unreachable; keyword fallback mode active.")
         elif not ollama_info["model_available"]:

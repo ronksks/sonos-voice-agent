@@ -105,4 +105,3 @@ def test_fast_path_latency_with_a_cached_catalog():
         elapsed_ms.append((perf_counter() - start) * 1000)
         assert result[0].query == "Bae Bee"
     assert sorted(elapsed_ms)[int(len(elapsed_ms) * 0.95)] < 10
-

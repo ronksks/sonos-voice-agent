@@ -34,4 +34,3 @@ def test_configured_alias_may_target_a_real_favorite_only():
         "COFFEE"
     ) == "Coffee Shop Essentials"
     assert FavoriteCatalog([], {"coffee": "Coffee Shop Essentials"}).resolve("coffee") is None
-

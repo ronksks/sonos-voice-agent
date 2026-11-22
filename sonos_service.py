@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
@@ -426,7 +426,9 @@ class SonosService:
         self._favorites_cache: List[Any] = []
         self._favorites_ts: Optional[float] = None
         self._household_snapshot: Optional[HouseholdSnapshot] = None
-        self._household_refresh_lock = threading.Lock()
+        self._household_refresh_lock = threading.Condition()
+        self._household_refresh: Optional[Future[HouseholdSnapshot]] = None
+        self._household_discovery_ok = False
 
     def _get_requests_session(self) -> requests.Session:
         session = getattr(self._thread_local, "session", None)
@@ -438,8 +440,10 @@ class SonosService:
     def reset_caches(self) -> None:
         """Clear both speaker topology and favorites caches."""
         with self._household_refresh_lock:
+            self._household_refresh_lock.wait_for(lambda: self._household_refresh is None)
             self.registry.invalidate()
             self._household_snapshot = None
+            self._household_discovery_ok = False
             with self._favorites_lock:
                 self._favorites_cache = []
                 self._favorites_ts = None
@@ -448,59 +452,87 @@ class SonosService:
     def household_snapshot(self) -> Optional[HouseholdSnapshot]:
         return self._household_snapshot
 
+    @property
+    def household_discovery_ok(self) -> bool:
+        return self._household_discovery_ok
+
     def refresh_household_cache(self) -> HouseholdSnapshot:
-        """Gather read-only household data and publish it without blocking readers."""
+        """Publish one read-only refresh and share its result with concurrent callers."""
         with self._household_refresh_lock:
-            previous = self._household_snapshot or HouseholdSnapshot()
-            devices = self.registry.discover(force_refresh=True, preserve_on_empty=True)
-            if not devices:
-                self._household_snapshot = previous
-                return previous
+            pending = self._household_refresh
+            if pending is None:
+                self._household_refresh = future = Future()
+        if pending is not None:
+            return pending.result()
 
-            room_names = {}
-            groups: dict[str, list[str]] = {}
-            rooms_by_uid = {getattr(speaker, "uid", None): room for room, speaker in devices.items()}
-            previous_coordinators = {
-                member: coordinator for coordinator, members in previous.groups for member in members
-            }
-            for room, speaker in sorted(devices.items()):
-                try:
-                    room_names[room] = str(speaker.player_name)
-                except Exception:
-                    room_names[room] = previous.room_names.get(room, room.replace("_", " ").title())
-                try:
-                    coordinator = _get_coordinator(speaker)
-                    coordinator_room = rooms_by_uid.get(getattr(coordinator, "uid", None), room)
-                except Exception:
-                    coordinator_room = previous_coordinators.get(room, room)
-                    if coordinator_room not in devices:
-                        coordinator_room = room
-                groups.setdefault(coordinator_room, []).append(room)
-
-            seed = devices.get(self.settings.default_room) or next(iter(devices.values()))
-            try:
-                favorites = tuple(seed.music_library.get_sonos_favorites())
-            except Exception as exc:
-                logger.warning("Failed to refresh Sonos Favorites: %s", exc)
-                with self._favorites_lock:
-                    favorites = tuple(self._favorites_cache)
-            else:
-                with self._favorites_lock:
-                    self._favorites_cache = list(favorites)
-                    self._favorites_ts = self._clock()
-
-            snapshot = HouseholdSnapshot(
-                devices=MappingProxyType(devices),
-                room_names=MappingProxyType(room_names),
-                groups=tuple((coordinator, tuple(members)) for coordinator, members in sorted(groups.items())),
-                favorites=favorites,
-                catalog=FavoriteCatalog(
-                    (str(item.title) for item in favorites if getattr(item, "title", None)),
-                    self.settings.favorite_aliases,
-                ),
-            )
+        try:
+            snapshot = self._load_household_snapshot()
             self._household_snapshot = snapshot
+            future.set_result(snapshot)
             return snapshot
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._household_refresh_lock:
+                self._household_refresh = None
+                self._household_refresh_lock.notify_all()
+
+    def _load_household_snapshot(self) -> HouseholdSnapshot:
+        previous = self._household_snapshot or HouseholdSnapshot()
+        try:
+            devices = self.registry.discover(force_refresh=True, preserve_on_empty=True)
+        except Exception:
+            self._household_discovery_ok = False
+            raise
+        if not devices:
+            self._household_discovery_ok = False
+            return previous
+
+        room_names = {}
+        groups: dict[str, list[str]] = {}
+        rooms_by_uid = {getattr(speaker, "uid", None): room for room, speaker in devices.items()}
+        previous_coordinators = {
+            member: coordinator for coordinator, members in previous.groups for member in members
+        }
+        for room, speaker in sorted(devices.items()):
+            try:
+                room_names[room] = str(speaker.player_name)
+            except Exception:
+                room_names[room] = previous.room_names.get(room, room.replace("_", " ").title())
+            try:
+                coordinator = getattr(getattr(speaker, "group", None), "coordinator", None)
+                coordinator_room = rooms_by_uid.get(getattr(coordinator, "uid", None), room)
+            except Exception:
+                coordinator_room = previous_coordinators.get(room, room)
+                if coordinator_room not in devices:
+                    coordinator_room = room
+            groups.setdefault(coordinator_room, []).append(room)
+
+        seed = devices.get(self.settings.default_room) or next(iter(devices.values()))
+        try:
+            favorites = tuple(seed.music_library.get_sonos_favorites())
+        except Exception as exc:
+            logger.warning("Failed to refresh Sonos Favorites: %s", exc)
+            with self._favorites_lock:
+                favorites = tuple(self._favorites_cache)
+        else:
+            with self._favorites_lock:
+                self._favorites_cache = list(favorites)
+                self._favorites_ts = self._clock()
+
+        snapshot = HouseholdSnapshot(
+            devices=MappingProxyType(devices),
+            room_names=MappingProxyType(room_names),
+            groups=tuple((coordinator, tuple(members)) for coordinator, members in sorted(groups.items())),
+            favorites=favorites,
+            catalog=FavoriteCatalog(
+                (str(item.title) for item in favorites if getattr(item, "title", None)),
+                self.settings.favorite_aliases,
+            ),
+        )
+        self._household_discovery_ok = True
+        return snapshot
 
     def _get_speaker(self, room: Optional[str], snapshot: Optional[HouseholdSnapshot]) -> Tuple[str, Any]:
         if snapshot is not None:
@@ -869,24 +901,22 @@ class SonosService:
 
         target = getattr(match, "reference", None) or match
 
-        # Prefer queue insertion for playlists/albums/tracks, with play_uri fallback for live streams
+        # Queue rejection is a known condition for some saved live streams.
+        # Transport failures after playback starts must propagate to the caller.
+        if mode == "replace":
+            coord.clear_queue()
         try:
-            if mode == "replace":
-                coord.clear_queue()
+            if mode == "play_next":
+                coord.add_to_queue(target, position=self._next_queue_position(coord))
+            else:
                 coord.add_to_queue(target)
-                coord.play_from_queue(0)
-            elif mode == "play_next":
-                pos = self._next_queue_position(coord)
-                coord.add_to_queue(target, position=pos)
-            else:  # append
-                coord.add_to_queue(target)
-            return str(match.title)
-        except Exception as queue_exc:
+        except (NotSupportedException, SoCoUPnPException) as exc:
+            if isinstance(exc, SoCoUPnPException) and _upnp_error_code(exc) != "800":
+                raise
             if mode != "replace":
                 raise UnsupportedOperationError(
                     f"Favorite '{match.title}' is a live stream and cannot be queued with mode='{mode}'."
-                ) from queue_exc
-            logger.debug("Queue playback failed for favorite '%s' (%s); falling back to play_uri.", match.title, queue_exc)
+                ) from exc
             uri = target.get_uri() if hasattr(target, "get_uri") else getattr(target, "uri", None)
             if not uri:
                 raise SonosServiceError(f"Favorite '{match.title}' has no playable URI.", code="invalid_favorite")
@@ -897,7 +927,10 @@ class SonosService:
                 except Exception:
                     meta = ""
             coord.play_uri(uri, meta=meta, title=str(match.title))
-            return str(match.title)
+        else:
+            if mode == "replace":
+                coord.play_from_queue(0)
+        return str(match.title)
 
     def _next_queue_position(self, coord: Any) -> int:
         """Compute 1-based SoCo queue insertion index immediately after the currently playing track."""

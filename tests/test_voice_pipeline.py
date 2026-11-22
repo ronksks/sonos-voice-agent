@@ -321,3 +321,69 @@ def test_disabled_apple_music_is_not_used_for_automatic_recovery():
         body = fx.client.post("/command", json={"command": "Play New Release"}).json()
         assert body["error_code"] == "media_not_found"
         assert fx.searches == []
+
+
+def test_background_refresh_retries_failed_ollama_warmup():
+    retried = Event()
+    attempts = []
+
+    async def warmup(payload):
+        assert not payload.get("messages")
+        attempts.append(payload)
+        if len(attempts) == 1:
+            return httpx.Response(503, json={"error": "starting up"})
+        retried.set()
+        return httpx.Response(200, json={"done": True, "done_reason": "load"})
+
+    with voice_fixture(env={"VOICE_CACHE_REFRESH_SECONDS": "0.05"}, warmup=True, chat_handler=warmup):
+        assert retried.wait(1)
+
+
+def test_grouping_with_an_unknown_coordinator_keeps_rooms_unchanged():
+    with voice_fixture() as fx:
+        body = fx.client.post("/command", json={"command": "Group kids room with garage"}).json()
+        assert body["error_code"] == "room_not_found"
+        assert fx.household["kids_room"].group.coordinator is fx.household["kids_room"]
+        assert not fx.household["kids_room"].calls
+        assert fx.chat == []
+
+
+def test_hebrew_apple_music_qualifier_is_a_source_not_a_room():
+    actions = [{"tool": "play", "query": "שירי ערש", "room": "kids_room", "source": "favorite"}]
+    with voice_fixture(actions=actions) as fx:
+        body = fx.client.post("/command", json={"command": "תנגן שירי ערש באפל מיוזיק בחדר הילדים"}).json()
+        assert body["error_code"] == "media_not_found"
+        assert fx.searches == ["שירי ערש"]
+        assert not fx.household["kids_room"].calls
+
+
+def test_explicit_saved_favorite_uses_fast_path():
+    with voice_fixture() as fx:
+        body = fx.client.post("/command", json={"command": "Play Bae Bee on my favorites in kids room"}).json()
+        assert body["reply"] == "Playing Bae Bee in the Kids Room"
+        assert fx.chat == fx.searches == []
+
+
+def test_unknown_bare_room_does_not_mutate_the_default_room():
+    with voice_fixture() as fx:
+        result = fx.client.post("/command", json={"command": "Mute garage"}).json()
+        assert result["error_code"] == "room_not_found"
+        assert not fx.household["living_room"].mute
+        assert fx.chat == []
+
+
+def test_timed_out_favorite_playback_is_never_sent_twice(monkeypatch):
+    with voice_fixture() as fx:
+        speaker = fx.household["kids_room"]
+        original = speaker.play_from_queue
+
+        def timeout_after_play(index):
+            original(index)
+            raise TimeoutError("Lost the playback response")
+
+        monkeypatch.setattr(speaker, "play_from_queue", timeout_after_play)
+        result = fx.client.post("/command", json={"command": "Play Bae Bee in kids room"}).json()
+        assert result["error_code"] == "speaker_unreachable"
+        assert speaker.calls.count("play_from_queue:0") == 1
+        assert not speaker.played_uris
+        assert fx.searches == []
