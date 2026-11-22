@@ -261,7 +261,7 @@ def test_command_endpoint_fast_path_for_read_only_status_skips_ollama():
             body = resp.json()
             assert body["ok"] is True
             assert body["model_used"] == "fast-path"
-            assert "living_room" in body["reply"]
+            assert "Living Room" in body["reply"]
             assert "Bohemian Rhapsody" in body["reply"]
             assert household["living_room"].queue == []
             assert household["living_room"].calls == []

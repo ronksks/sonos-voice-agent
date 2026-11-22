@@ -372,17 +372,20 @@ class SpeakerRegistry:
                 self._last_discovery_source = "empty"
             return dict(self._by_room)
 
-    def get_speaker(self, room: Optional[str]) -> Tuple[str, Any]:
+    def get_speaker(
+        self, room: Optional[str], *, cached_devices: Optional[Mapping[str, Any]] = None
+    ) -> Tuple[str, Any]:
         """Resolve a room name strictly to a visible SoCo speaker (never silently falls back)."""
         canonical = self.resolve_room_alias(room)
-        devices = self.discover(force_refresh=False)
+        devices = cached_devices if cached_devices is not None else self.discover(force_refresh=False)
         if canonical in devices:
             return canonical, devices[canonical]
 
-        # Retry once with forced refresh in case a speaker rebooted or renewed DHCP
-        devices = self.discover(force_refresh=True)
-        if canonical in devices:
-            return canonical, devices[canonical]
+        if cached_devices is None:
+            # Live callers may retry discovery after a reboot or DHCP change.
+            devices = self.discover(force_refresh=True)
+            if canonical in devices:
+                return canonical, devices[canonical]
 
         if not devices:
             raise NoSpeakersError(
@@ -499,19 +502,28 @@ class SonosService:
             self._household_snapshot = snapshot
             return snapshot
 
+    def _get_speaker(self, room: Optional[str], snapshot: Optional[HouseholdSnapshot]) -> Tuple[str, Any]:
+        if snapshot is not None:
+            return self.registry.get_speaker(room, cached_devices=snapshot.devices)
+        shared = self.household_snapshot
+        if shared is not None and self.registry.resolve_room_alias(room) in shared.devices:
+            return self.registry.get_speaker(room, cached_devices=shared.devices)
+        return self.registry.get_speaker(room)
+
     def _run_with_recovery(
         self,
         room: Optional[str],
         op: Callable[[str, Any], T],
         *,
         retry_on_network_error: bool = True,
+        snapshot: Optional[HouseholdSnapshot] = None,
     ) -> T:
-        """Execute a speaker operation with automatic one-shot topology refresh on IP drift/drop."""
-        resolved_room, speaker = self.registry.get_speaker(room)
+        """Execute a speaker operation, with rediscovery available to live callers."""
+        resolved_room, speaker = self._get_speaker(room, snapshot)
         try:
             return op(resolved_room, speaker)
         except _NETWORK_EXCEPTIONS as exc:
-            if not retry_on_network_error:
+            if snapshot is not None or not retry_on_network_error:
                 raise SonosServiceError(
                     f"Speaker '{resolved_room}' is unreachable: {exc}",
                     code="speaker_unreachable",
@@ -558,7 +570,10 @@ class SonosService:
     # ------------------------------------------------------------------
 
     def list_rooms(self, force_refresh: bool = False) -> List[str]:
-        return sorted(self.registry.discover(force_refresh=force_refresh).keys())
+        snapshot = self.household_snapshot
+        if snapshot is not None:
+            return sorted((self.refresh_household_cache() if force_refresh else snapshot).devices)
+        return sorted(self.registry.discover(force_refresh=force_refresh))
 
     def _detect_source_kind(self, speaker: Any, coord: Any, track_info: Dict[str, Any], state: str) -> SourceKind:
         try:
@@ -697,9 +712,11 @@ class SonosService:
             tv_audio=tv_audio,
         )
 
-    def get_room_state(self, room: Optional[str] = None) -> RoomState:
+    def get_room_state(
+        self, room: Optional[str] = None, *, snapshot: Optional[HouseholdSnapshot] = None
+    ) -> RoomState:
         """Fetch structured playback, volume, group, and capability state for a single room."""
-        return self._run_with_recovery(room, self._build_room_state)
+        return self._run_with_recovery(room, self._build_room_state, snapshot=snapshot)
 
     def get_household_state(self, room: Optional[str] = None) -> HouseholdState:
         """Inspect one room or all visible Sonos rooms in parallel."""
@@ -825,37 +842,28 @@ class SonosService:
             )
         return FavoritesList(count=len(items), favorites=items)
 
-    def _find_favorite_match(self, query: str) -> Optional[Any]:
-        normalized = query.strip().lower()
-        aliased = self.settings.favorite_aliases.get(normalized, normalized)
-        if not aliased:
+    def _find_favorite_match(
+        self, query: str, snapshot: Optional[HouseholdSnapshot] = None
+    ) -> Optional[Any]:
+        cached = snapshot if snapshot is not None else self.household_snapshot
+        if cached is not None:
+            title = cached.catalog.resolve(query)
+            if title:
+                return next((item for item in cached.favorites if getattr(item, "title", None) == title), None)
             return None
 
-        def _search(favs: List[Any]) -> Optional[Any]:
-            # Exact title match first
-            for fav in favs:
-                title = getattr(fav, "title", None)
-                if title and title.strip().lower() == aliased:
-                    return fav
-            # Substring match next
-            for fav in favs:
-                title = getattr(fav, "title", None)
-                if title and aliased in title.lower():
-                    return fav
-            # Fuzzy fallback
-            titles_map = {str(f.title).lower(): f for f in favs if getattr(f, "title", None)}
-            close = difflib.get_close_matches(aliased, list(titles_map.keys()), n=1, cutoff=0.72)
-            if close:
-                return titles_map[close[0]]
-            return None
+        for force_refresh in (False, True):
+            by_title = {str(item.title): item for item in self.get_favorites(force_refresh) if getattr(item, "title", None)}
+            catalog = FavoriteCatalog(by_title, self.settings.favorite_aliases)
+            if title := catalog.resolve(query):
+                return by_title[title]
+        return None
 
-        match = _search(self.get_favorites(force_refresh=False))
-        if match is not None:
-            return match
-        return _search(self.get_favorites(force_refresh=True))
-
-    def _play_favorite_on_coordinator(self, coord: Any, query: str, mode: QueueInsertMode = "replace") -> Optional[str]:
-        match = self._find_favorite_match(query)
+    def _play_favorite_on_coordinator(
+        self, coord: Any, query: str, mode: QueueInsertMode = "replace", *,
+        snapshot: Optional[HouseholdSnapshot] = None,
+    ) -> Optional[str]:
+        match = self._find_favorite_match(query, snapshot)
         if match is None:
             return None
 
@@ -901,6 +909,8 @@ class SonosService:
             return 1
 
     def _search_apple_music_tracks(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+        if not self.settings.apple_music_search_enabled:
+            return []
         getter = self._http_get or self._get_requests_session().get
         try:
             res = getter(
@@ -960,7 +970,10 @@ class SonosService:
                 logger.debug("ShareLinkPlugin failed for URL %s: %s", url, exc)
 
         if added == 0:
-            return None
+            raise SonosServiceError(
+                f"Found Apple Music tracks for '{query}' but couldn't add them to the Sonos queue.",
+                code="media_playback_failed",
+            )
 
         if mode == "replace":
             coord.play_from_queue(0)
@@ -976,7 +989,10 @@ class SonosService:
     # Playback, Volume, Grouping & Source Controls
     # ------------------------------------------------------------------
 
-    def control_playback(self, action: PlaybackAction, room: Optional[str] = None) -> ActionResult:
+    def control_playback(
+        self, action: PlaybackAction, room: Optional[str] = None, *,
+        include_state: bool = True, snapshot: Optional[HouseholdSnapshot] = None,
+    ) -> ActionResult:
         """Execute coordinator-aware playback transport control (resume/pause/stop/next/previous)."""
 
         def _op(resolved_room: str, speaker: Any) -> ActionResult:
@@ -1046,10 +1062,10 @@ class SonosService:
                 action=action,
                 room=resolved_room,
                 message=msg,
-                state=self._build_room_state(resolved_room, speaker),
+                state=self._build_room_state(resolved_room, speaker) if include_state else None,
             )
 
-        return self._run_with_recovery(room, _op)
+        return self._run_with_recovery(room, _op, snapshot=snapshot)
 
     def play_media(
         self,
@@ -1057,11 +1073,14 @@ class SonosService:
         room: Optional[str] = None,
         source: MediaSource = "auto",
         mode: QueueInsertMode = "replace",
+        *,
+        include_state: bool = True,
+        snapshot: Optional[HouseholdSnapshot] = None,
     ) -> ActionResult:
         """Search and play or queue a Sonos Favorite or Apple Music track."""
         cleaned_query = (query or "").strip()
         if not cleaned_query:
-            return self.control_playback("resume", room=room)
+            return self.control_playback("resume", room=room, include_state=include_state, snapshot=snapshot)
 
         def _op(resolved_room: str, speaker: Any) -> ActionResult:
             coord = _get_coordinator(speaker)
@@ -1076,7 +1095,7 @@ class SonosService:
                         action="play_media",
                         room=resolved_room,
                         message=msg,
-                        state=self._build_room_state(resolved_room, speaker),
+                        state=self._build_room_state(resolved_room, speaker) if include_state else None,
                         details={"source": "apple_music", "mode": mode, **am},
                     )
                 raise MediaNotFoundError(
@@ -1085,7 +1104,7 @@ class SonosService:
                 )
 
             if source == "favorite":
-                fav_title = self._play_favorite_on_coordinator(coord, cleaned_query, mode=mode)
+                fav_title = self._play_favorite_on_coordinator(coord, cleaned_query, mode=mode, snapshot=snapshot)
                 if fav_title:
                     msg = f"{verb} favorite '{fav_title}' in {resolved_room}."
                     return ActionResult(
@@ -1093,10 +1112,10 @@ class SonosService:
                         action="play_media",
                         room=resolved_room,
                         message=msg,
-                        state=self._build_room_state(resolved_room, speaker),
+                        state=self._build_room_state(resolved_room, speaker) if include_state else None,
                         details={"source": "favorite", "mode": mode, "title": fav_title},
                     )
-                available = self.get_favorite_titles()
+                available = list(snapshot.favorite_titles) if snapshot is not None else self.get_favorite_titles()
                 raise MediaNotFoundError(
                     f"Sonos favorite matching '{cleaned_query}' not found. Available favorites: {available}",
                     details={"query": cleaned_query, "available_favorites": available},
@@ -1104,7 +1123,7 @@ class SonosService:
 
             # source == "auto": try favorites first, then Apple Music catalog
             try:
-                fav_title = self._play_favorite_on_coordinator(coord, cleaned_query, mode=mode)
+                fav_title = self._play_favorite_on_coordinator(coord, cleaned_query, mode=mode, snapshot=snapshot)
                 if fav_title:
                     msg = f"{verb} favorite '{fav_title}' in {resolved_room}."
                     return ActionResult(
@@ -1112,7 +1131,7 @@ class SonosService:
                         action="play_media",
                         room=resolved_room,
                         message=msg,
-                        state=self._build_room_state(resolved_room, speaker),
+                        state=self._build_room_state(resolved_room, speaker) if include_state else None,
                         details={"source": "favorite", "mode": mode, "title": fav_title},
                     )
             except Exception as fav_exc:
@@ -1126,7 +1145,7 @@ class SonosService:
                     action="play_media",
                     room=resolved_room,
                     message=msg,
-                    state=self._build_room_state(resolved_room, speaker),
+                    state=self._build_room_state(resolved_room, speaker) if include_state else None,
                     details={"source": "apple_music", "mode": mode, **am},
                 )
 
@@ -1135,7 +1154,7 @@ class SonosService:
                 details={"query": cleaned_query, "source": "auto"},
             )
 
-        return self._run_with_recovery(room, _op)
+        return self._run_with_recovery(room, _op, snapshot=snapshot)
 
     def _is_quiet_hours(self) -> bool:
         start = self.settings.quiet_hours_start
@@ -1179,6 +1198,8 @@ class SonosService:
         mute: Optional[bool] = None,
         apply_to_group: bool = False,
         force: bool = False,
+        include_state: bool = True,
+        snapshot: Optional[HouseholdSnapshot] = None,
     ) -> VolumeResult:
         """Set absolute volume, adjust relative delta, or toggle mute with optional safety caps."""
         if level is None and delta is None and mute is None:
@@ -1234,17 +1255,19 @@ class SonosService:
                 capped=capped,
                 cap_reason=cap_reason,
                 applied_to_group=apply_to_group,
-                state=self._build_room_state(resolved_room, speaker),
+                state=self._build_room_state(resolved_room, speaker) if include_state else None,
             )
 
-        return self._run_with_recovery(room, _op)
+        return self._run_with_recovery(room, _op, snapshot=snapshot)
 
-    def group_rooms(self, coordinator_room: str, member_rooms: List[str]) -> GroupResult:
+    def group_rooms(
+        self, coordinator_room: str, member_rooms: List[str], *, snapshot: Optional[HouseholdSnapshot] = None
+    ) -> GroupResult:
         """Join one or more member rooms into coordinator_room's active playback group."""
         if not member_rooms:
             raise SonosServiceError("Provide at least one room in member_rooms.", code="invalid_parameters")
 
-        coord_room_name, target_speaker = self.registry.get_speaker(coordinator_room)
+        coord_room_name, target_speaker = self._get_speaker(coordinator_room, snapshot)
         target_coord = _get_coordinator(target_speaker)
         target_uid = getattr(target_coord, "uid", None)
         target_ip = getattr(target_coord, "ip_address", None)
@@ -1253,7 +1276,7 @@ class SonosService:
         skipped: List[str] = []
 
         for raw_member in member_rooms:
-            member_name, member_speaker = self.registry.get_speaker(raw_member)
+            member_name, member_speaker = self._get_speaker(raw_member, snapshot)
             member_coord = _get_coordinator(member_speaker)
             member_uid = getattr(member_speaker, "uid", None)
             member_ip = getattr(member_speaker, "ip_address", None)
@@ -1296,7 +1319,7 @@ class SonosService:
             message=msg,
         )
 
-    def ungroup_rooms(self, rooms: List[str]) -> GroupResult:
+    def ungroup_rooms(self, rooms: List[str], *, snapshot: Optional[HouseholdSnapshot] = None) -> GroupResult:
         """Ungroup one or more rooms from their current Sonos groups."""
         if not rooms:
             raise SonosServiceError("Provide at least one room to ungroup.", code="invalid_parameters")
@@ -1305,7 +1328,7 @@ class SonosService:
         skipped: List[str] = []
 
         for raw_room in rooms:
-            room_name, speaker = self.registry.get_speaker(raw_room)
+            room_name, speaker = self._get_speaker(raw_room, snapshot)
             group = getattr(speaker, "group", None)
             members = [m for m in getattr(group, "members", []) if _is_visible_speaker(m)] if group else []
             if len(members) <= 1 and group is not None:
@@ -1334,7 +1357,10 @@ class SonosService:
             message=msg,
         )
 
-    def select_source(self, source: InputSource, room: Optional[str] = None) -> ActionResult:
+    def select_source(
+        self, source: InputSource, room: Optional[str] = None, *,
+        include_state: bool = True, snapshot: Optional[HouseholdSnapshot] = None,
+    ) -> ActionResult:
         """Switch a speaker to its hardware TV (HDMI/Optical) or Line-In input."""
         normalized_source = str(source or "").strip().lower()
 
@@ -1342,7 +1368,7 @@ class SonosService:
             if normalized_source in ("tv", "hdmi", "spdif"):
                 if not _is_soundbar(speaker):
                     soundbars = [
-                        r for r, spk in sorted(self.registry.discover().items()) if _is_soundbar(spk)
+                        r for r, spk in sorted((snapshot.devices if snapshot is not None else self.registry.discover()).items()) if _is_soundbar(spk)
                     ]
                     hint = f" Soundbar rooms with TV input: {soundbars}." if soundbars else ""
                     raise UnsupportedOperationError(
@@ -1362,14 +1388,14 @@ class SonosService:
                 action="select_source",
                 room=resolved_room,
                 message=msg,
-                state=self._build_room_state(resolved_room, speaker),
+                state=self._build_room_state(resolved_room, speaker) if include_state else None,
                 details={"source": normalized_source},
             )
 
-        return self._run_with_recovery(room, _op)
+        return self._run_with_recovery(room, _op, snapshot=snapshot)
 
     # ------------------------------------------------------------------
-    # Backwards-Compatible Legacy Dispatcher (used by voice agent)
+    # Backwards-Compatible Legacy Dispatcher
     # ------------------------------------------------------------------
 
     def execute_tool(self, tool: str, action: Dict[str, Any]) -> str:

@@ -99,3 +99,29 @@ def test_empty_favorites_remain_cached(cached_household):
     assert svc.list_favorites().count == 0
     assert library.fetch_count == 1
 
+
+
+def test_periodic_refresh_publishes_without_a_health_request(cached_household, monkeypatch):
+    settings = load_settings({"VOICE_CACHE_REFRESH_SECONDS": "0.05"})
+    service = cached_household.service
+    library = cached_household.devices["living_room"].music_library
+    refresh_observed = Event()
+    original = library.get_sonos_favorites
+
+    def fetch_favorites():
+        favorites = original()
+        if library.fetch_count > 1:
+            refresh_observed.set()
+            return favorites + [FakeDidlFavorite("Bae Bee", "x-fake:lullaby")]
+        return favorites
+
+    monkeypatch.setattr(library, "get_sonos_favorites", fetch_favorites)
+    ollama = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"models": []})))
+    app = create_app(settings, service=service, ollama_client=ollama, enable_warmup=False)
+    with TestClient(app):
+        assert refresh_observed.wait(2)
+        deadline = monotonic() + 1
+        while "Bae Bee" not in service.get_favorite_titles():
+            assert monotonic() < deadline
+            sleep(0.01)
+        assert all(not device.calls for device in cached_household.devices.values())

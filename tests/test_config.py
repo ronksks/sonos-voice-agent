@@ -50,5 +50,5 @@ def test_load_settings_defaults_and_overrides():
     assert settings.ollama_model == "qwen2.5:3b"
     assert settings.ollama_keep_alive == "10m"
     assert settings.sonos_api_key == "secret-token"
-    assert load_settings({}).ollama_keep_alive == "10m"
+    assert load_settings({}).ollama_keep_alive == "24h"
     assert load_settings({"OLLAMA_KEEP_ALIVE": "-1"}).ollama_keep_alive == -1

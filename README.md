@@ -40,7 +40,7 @@ Unified **Model Context Protocol (MCP v2)** server and **bilingual (English/Hebr
   - **Volume Safety Guardrails & Hardware Ramping**: Per-room max caps, overnight quiet-hours caps (with `force=true` override), and speaker-side `ramp_to_volume`.
   - **Non-Destructive Queue Curation**: `play_next`, `append`, `manage_queue`, and parallel multi-track `curate_queue` via Apple Music `ShareLinkPlugin`.
   - **Sleep Timers, Snapshot Announcements & Scenes**: Native sleep timers, `Snapshot`-restore audio chimes, and declarative `scenes.json` with `exclude_rooms` protection (e.g., protect a sleeping baby's room!).
-- **Bilingual Voice Agent (`/command`)**: Async FastAPI + `httpx.AsyncClient` routing English and Hebrew utterances through Ollama using strict JSON Schema (`format`) with multi-action support and a word-boundary keyword fallback.
+- **Bilingual Voice Agent (`/command`)** routes common English and Hebrew commands in memory and uses a warmed Ollama model with strict JSON Schema for compound requests. Voice and MCP share the Sonos room, group, and Favorites cache.
 - **Security Hardening**: Non-root Docker image, optional `SONOS_API_KEY` (`Authorization: Bearer` / `X-API-Key`) middleware, `Origin` & `Host` validation against CSRF/DNS rebinding, and strict `http(s)` URI validation on announcements.
 
 ## Quickstart (Docker Compose)
@@ -53,7 +53,7 @@ Unified **Model Context Protocol (MCP v2)** server and **bilingual (English/Hebr
    ```bash
    docker compose up -d --build
    ```
-3. Verify system health:
+3. Verify system health from cached diagnostics. `GET /health?refresh=true` schedules a read-only background refresh and returns the latest cached result.
    ```bash
    curl http://localhost:8080/health
    ```
@@ -107,14 +107,19 @@ Configure an iOS Shortcut to send an HTTP `POST` request to `http://<HOST_LAN_IP
 | `SOCO_REQUEST_TIMEOUT` | `5.0` | Per-request SoCo UPnP HTTP timeout in seconds (`soco.config.REQUEST_TIMEOUT`). |
 | `DISCOVERY_TIMEOUT` | `2.0` | SSDP multicast fallback timeout in seconds. |
 | `CACHE_TTL_SECONDS` | `180` | Speaker topology cache TTL in seconds. |
-| `FAVORITES_CACHE_TTL_SECONDS` | `300` | Sonos Favorites cache TTL in seconds. |
+| `FAVORITES_CACHE_TTL_SECONDS` | `300` | Favorites TTL when running standalone MCP without the background household refresh. |
+| `APPLE_MUSIC_SEARCH_ENABLED` | `true` | Allow Apple Music catalog searches when saved media is unavailable. |
+| `VOICE_CACHE_REFRESH_SECONDS` | `60` | Background household and Ollama health refresh interval in the unified app. |
 | `APPLE_MUSIC_COUNTRY` | `IL` | ISO country code for iTunes Search API catalog queries. |
 | `MAX_VOLUME_BY_ROOM` | `{}` | Optional JSON per-room volume ceiling, e.g. `{"kids_room": 40, "bedroom": 40}`. |
 | `QUIET_HOURS_START` / `END` | *(unset)* | Optional 0–23 hours enabling quiet-hours volume cap (supports overnight wrap like `21` -> `7`). |
 | `QUIET_HOURS_MAX_VOLUME` | `35` | Maximum volume during quiet hours unless `force=true`. |
 | `OLLAMA_URL` | `http://host.docker.internal:11434/api/chat` | Local Ollama chat API endpoint. |
 | `OLLAMA_MODEL` | `qwen2.5:3b` | Ollama model used for EN/HE voice command translation. |
-| `OLLAMA_TIMEOUT` | `30.0` | Read timeout for Ollama chat calls (connect timeout defaults to `3.0s`). |
+| `OLLAMA_TIMEOUT` | `30.0` | HTTP read timeout for Ollama warm-up (connect timeout defaults to `3.0s`). |
+| `OLLAMA_INFERENCE_TIMEOUT` | `0.5` | Voice translation deadline in seconds. A timeout activates the keyword fallback. |
+| `OLLAMA_NUM_PREDICT` | `192` | Maximum generated tokens for a voice action plan. |
+| `OLLAMA_KEEP_ALIVE` | `24h` | Model residency. Use a shorter duration such as `10m` when sharing limited GPU memory, or `-1` for an indefinite keep-alive. |
 | `SONOS_API_KEY` | *(unset)* | When set, protects `/command` and `/mcp` with Bearer / `X-API-Key` authentication. |
 | `ALLOWED_ORIGINS` | *(localhost only)* | Comma-separated allowed browser `Origin` headers (protects against LAN CSRF/DNS rebinding). |
 | `ALLOWED_HOSTS` | *(any)* | Optional comma-separated hostnames enforced against the `Host` header. |

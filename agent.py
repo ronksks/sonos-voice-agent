@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 import hmac
 import json
 import logging
 import re
+from time import perf_counter
 from typing import Any, Dict, List, Literal, Mapping, Optional
 from urllib.parse import urlparse
 
@@ -22,12 +24,13 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 import httpx
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from config import Settings, load_settings, normalize_room_name
-from media_resolver import FavoriteCatalog
+from media_resolver import FavoriteCatalog, media_key
 import server as mcp_server_module
-from sonos_service import SonosService, SonosServiceError, get_service, reset_service
+from models import MediaSource
+from sonos_service import HouseholdSnapshot, SonosService, SonosServiceError, get_service, reset_service
 from workflows import SonosWorkflows
 
 logger = logging.getLogger("sonos_agent")
@@ -56,6 +59,8 @@ VoiceSourceName = Literal["auto", "favorite", "apple_music", "resume", "tv", "li
 class VoiceAction(BaseModel):
     """Single structured Sonos action produced by Ollama or keyword fallback."""
 
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     tool: VoiceToolName
     room: Optional[str] = None
     target_room: Optional[str] = None
@@ -69,9 +74,28 @@ class VoiceAction(BaseModel):
     speech_enhancement: Optional[bool] = None
     scene_name: Optional[str] = None
 
+    @model_validator(mode="after")
+    def validate_action_parameters(self) -> VoiceAction:
+        field = _REQUIRED_ACTION_FIELDS.get(self.tool)
+        if field and getattr(self, field) is None:
+            raise ValueError(f"{self.tool} needs {field}")
+        if self.tool == "select_source" and self.source not in ("tv", "line_in"):
+            raise ValueError("select_source needs a hardware input")
+        if self.tool == "play" and self.source in ("favorite", "apple_music") and not (self.query or "").strip():
+            raise ValueError("playback of a selected source needs a query")
+        return self
+
+
+_REQUIRED_ACTION_FIELDS = {
+    "group": "target_room", "set_volume": "volume", "adjust_volume": "delta", "mute": "mute",
+    "set_sleep_timer": "minutes", "apply_scene": "scene_name",
+}
+
 
 class VoiceActionPlan(BaseModel):
     """Structured output schema passed directly to Ollama's `format` JSON Schema constraint."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     actions: List[VoiceAction] = Field(min_length=1, max_length=5)
 
@@ -428,18 +452,24 @@ def _build_system_prompt(
     rooms: List[str],
     favorites: List[str],
     scenes: List[str],
+    *,
+    catalog: Optional[FavoriteCatalog] = None,
+    groups: tuple[tuple[str, tuple[str, ...]], ...] = (),
 ) -> str:
+    catalog = catalog if catalog is not None else FavoriteCatalog(favorites, settings.favorite_aliases)
     context_payload = json.dumps(
         {
             "default_room": settings.default_room,
             "valid_rooms": rooms,
             "room_aliases": settings.room_synonyms,
             "saved_favorites": favorites,
-            "favorite_aliases": settings.favorite_aliases,
+            "favorite_aliases": catalog.prompt_aliases(),
+            "groups": dict(groups),
             "scenes": scenes,
         },
         ensure_ascii=False,
-    )
+        separators=(",", ":"),
+    ).replace("<", "\\u003c")
     return (
         "You translate voice commands in English or Hebrew into a JSON object matching "
         '{"actions": [<VoiceAction>, ...]}.\n'
@@ -463,7 +493,7 @@ def _build_system_prompt(
         f"<context_data>{context_payload}</context_data>\n"
         "Rules:\n"
         "1. Map spoken room names/aliases (English or Hebrew) to canonical IDs in valid_rooms. Omit `room` or use default_room if unspecified.\n"
-        "2. Match spoken radio stations or favorite aliases using favorite_aliases and saved_favorites in <context_data> with tool='play', source='favorite'.\n"
+        "2. Prefer `saved_favorites` and `favorite_aliases` for media requests, including phonetic spelling and moods. Set source to 'favorite' and query to the exact saved title. Preserve any source explicitly requested.\n"
         "3. For artists, songs, or albums not in saved_favorites, use tool='play', source='apple_music'.\n"
         "4. For plain play/resume without a title, use tool='play', source='resume'.\n"
         "5. Only populate fields needed for each action; omit unused fields. Return ONLY valid JSON.\n"
@@ -475,41 +505,189 @@ def _build_system_prompt(
     )
 
 
-def _execute_voice_action(action: VoiceAction, service: SonosService, workflows: SonosWorkflows) -> str:
+_APPLE_MUSIC_SOURCE = re.compile(r"\b(?:(?:on|from|via|using)\s+apple music|(?:מ|ב)אפל מיוזיק)\b", re.IGNORECASE)
+_FAVORITES_SOURCE = re.compile(
+    r"\b(?:(?:on|from|via)\s+(?:my\s+)?(?:sonos(?: favorites)?|favorites)|מהמועדפים)\b", re.IGNORECASE
+)
+
+
+def _spoken_media_query(command: str, room: str, settings: Settings, snapshot: HouseholdSnapshot) -> str:
+    prefix = _PLAY_PREFIX_RE.match(command)
+    if not prefix or _COMPOUND_ACTION.search(command):
+        return ""
+    query = _FAVORITES_SOURCE.sub("", _APPLE_MUSIC_SOURCE.sub("", command[prefix.end():])).strip()
+    aliases = _room_alias_index(tuple(snapshot.devices), tuple(settings.room_synonyms.items()))
+    for separator in reversed(list(_MEDIA_ROOM_SEPARATOR.finditer(query))):
+        if _room_reference(query[separator.end():].rstrip(".!?"), aliases, allow_unknown=True) == room:
+            query = query[:separator.start()]
+            break
+    return re.sub(r"^את\s+", "", query.strip()).rstrip(".!?")
+
+
+def _play_voice_media(
+    action: VoiceAction,
+    room: str,
+    service: SonosService,
+    snapshot: HouseholdSnapshot,
+    command: str,
+    *,
+    single_action: bool,
+) -> str:
+    query = (action.query or "").strip()
+    spoken = _spoken_media_query(command, room, service.settings, snapshot) if single_action else ""
+    explicit_source: Optional[MediaSource] = None
+    if _APPLE_MUSIC_SOURCE.search(command) and (single_action or action.source == "apple_music"):
+        explicit_source = "apple_music"
+    elif _FAVORITES_SOURCE.search(command) and (single_action or action.source == "favorite"):
+        explicit_source = "favorite"
+
+    display = _spoken_room(room, snapshot)
+    if not explicit_source and (action.source == "resume" or not query):
+        service.control_playback("resume", room, include_state=False, snapshot=snapshot)
+        return f"Resumed playback in {display}"
+
+    query = (spoken or query) if explicit_source else (query or spoken)
+    if not query:
+        raise SonosServiceError("Which title should I play?", code="invalid_parameters")
+
+    catalog = snapshot.catalog
+    title = None if explicit_source == "apple_music" else (catalog.resolve(spoken) or catalog.resolve(query))
+    source: MediaSource = explicit_source or ("favorite" if title or action.source == "favorite" else "apple_music")
+    first_query = title or query
+    try:
+        result = service.play_media(first_query, room=room, source=source, include_state=False, snapshot=snapshot)
+    except SonosServiceError as exc:
+        if exc.code != "media_not_found" or explicit_source == "apple_music":
+            raise
+        # Reconsider the spoken request without replaying the failed candidate.
+        excluded = frozenset({first_query}) if source == "favorite" else frozenset()
+        recovery_title = catalog.resolve(spoken or query, excluded)
+        if recovery_title:
+            recovery_query, recovery_source = recovery_title, "favorite"
+        elif source == "favorite" and explicit_source is None and service.settings.apple_music_search_enabled:
+            recovery_query, recovery_source = spoken or query, "apple_music"
+        else:
+            raise
+        logger.info("Retrying unresolved media in %s using %s", room, recovery_source)
+        result = service.play_media(
+            recovery_query, room=room, source=recovery_source, include_state=False, snapshot=snapshot,
+        )
+    return f"Playing {result.details['title']} in {display}"
+
+
+def _spoken_room(room: str, snapshot: HouseholdSnapshot) -> str:
+    name = snapshot.room_names.get(room, room.replace("_", " ").title())
+    return name if name.casefold().startswith("the ") else f"the {name}"
+
+
+def _execute_voice_action(
+    action: VoiceAction,
+    service: SonosService,
+    workflows: SonosWorkflows,
+    snapshot: HouseholdSnapshot,
+    command: str,
+    *,
+    single_action: bool,
+) -> str:
     room = service.registry.resolve_room_alias(action.room)
+    display = _spoken_room(room, snapshot)
+    cmd = action.tool
 
-    if action.tool == "set_sleep_timer":
-        return workflows.set_sleep_timer(room=room, minutes=action.minutes).message
-
-    if action.tool == "configure_tv_audio":
+    if cmd == "play":
+        return _play_voice_media(action, room, service, snapshot, command, single_action=single_action)
+    if cmd == "get_status":
+        state = service.get_room_state(room, snapshot=snapshot)
+        if state.state not in ("PLAYING", "PAUSED_PLAYBACK"):
+            return f"Nothing is playing in {display}. Volume is {state.volume}."
+        title = "TV audio" if state.source_type == "tv" else state.track.title if state.track else "Audio"
+        verb = "Playing" if state.state == "PLAYING" else "Paused"
+        return f"{verb} {title} in {display}. Volume is {state.volume}."
+    if cmd in ("pause", "stop", "next", "previous"):
+        result = service.control_playback(cmd, room, include_state=False, snapshot=snapshot)
+        return result.message.replace(room, display).rstrip(".")
+    if cmd in ("set_volume", "adjust_volume", "mute"):
+        result = service.set_volume(
+            room, level=action.volume if cmd == "set_volume" else None,
+            delta=action.delta if cmd == "adjust_volume" else None,
+            mute=action.mute if cmd == "mute" else None, include_state=False, snapshot=snapshot,
+        )
+        if cmd == "mute":
+            return f"{'Muted' if result.muted else 'Unmuted'} {display}"
+        return f"Volume is {result.volume} in {display}"
+    if cmd == "group":
+        target = service.registry.resolve_room_alias(action.target_room)
+        result = service.group_rooms(target, [room], snapshot=snapshot)
+        coordinator = _spoken_room(result.coordinator, snapshot)
+        return (
+            f"Grouped {display} with {coordinator}" if result.changed
+            else f"{display.capitalize()} is already grouped with {coordinator}"
+        )
+    if cmd == "ungroup":
+        result = service.ungroup_rooms([room], snapshot=snapshot)
+        return f"Ungrouped {display}" if result.changed else f"{display.capitalize()} is already ungrouped"
+    if cmd == "select_source" and action.source in ("tv", "line_in"):
+        result = service.select_source(action.source, room, include_state=False, snapshot=snapshot)
+        return result.message.replace(room, display).rstrip(".")
+    if cmd == "set_sleep_timer":
+        workflows.set_sleep_timer(room=room, minutes=action.minutes, snapshot=snapshot)
+        if not action.minutes:
+            return f"Canceled the sleep timer in {display}"
+        unit = "minute" if action.minutes == 1 else "minutes"
+        return f"Set the sleep timer for {action.minutes} {unit} in {display}"
+    if cmd == "configure_tv_audio":
         return workflows.configure_tv_audio(
-            room=room,
-            night_mode=action.night_mode,
-            speech_enhancement=action.speech_enhancement,
-        ).message
-
-    if action.tool == "apply_scene":
-        if not action.scene_name:
-            raise SonosServiceError("Scene name is required for apply_scene.", code="invalid_parameters")
+            room=room, night_mode=action.night_mode, speech_enhancement=action.speech_enhancement,
+            snapshot=snapshot, include_state=False,
+        ).message.replace(room, display)
+    if cmd == "apply_scene" and action.scene_name:
         return workflows.apply_scene(action.scene_name).message
-
-    payload = action.model_dump(exclude_none=True)
-    payload["room"] = room
-    if action.target_room:
-        payload["target_room"] = service.registry.resolve_room_alias(action.target_room)
-    return service.execute_tool(action.tool, payload)
+    raise SonosServiceError("The Sonos action is missing required details.", code="invalid_parameters")
 
 
-def _parse_llm_actions(raw_content: str, command: str, settings: Settings, known_rooms: List[str]) -> List[VoiceAction]:
-    data = json.loads(raw_content)
-    if isinstance(data, dict) and "actions" in data:
-        plan = VoiceActionPlan.model_validate(data)
-        return plan.actions
-    if isinstance(data, dict) and "tool" in data:
-        # Clean empty strings on optional room/target fields before Pydantic validation
-        cleaned = {k: (None if v == "" and k in ("room", "target_room", "source", "scene_name") else v) for k, v in data.items()}
-        return [VoiceAction.model_validate(cleaned)]
-    return fallback_keyword_parse(command, settings, known_rooms)
+_EMPTY_HOUSEHOLD = HouseholdSnapshot()
+_VOICE_PLAN_SCHEMA = VoiceActionPlan.model_json_schema()
+_CAUTIOUS_FALLBACK = re.compile(
+    r"\b(?:don't|do not|never|if|unless|אל|אם|אלא אם)\b", re.IGNORECASE
+)
+
+
+def _preserve_spoken_room(action: VoiceAction, command: str, settings: Settings, rooms: List[str]) -> None:
+    """Keep an explicit room suffix intact when the model omits or rewrites it."""
+    if _COMPOUND_ACTION.search(command) or action.tool == "group":
+        return
+    aliases = _room_alias_index(tuple(rooms), tuple(settings.room_synonyms.items()))
+    text = _FAVORITES_SOURCE.sub("", _APPLE_MUSIC_SOURCE.sub("", command)) if action.tool == "play" else command
+    for separator in reversed(list(_MEDIA_ROOM_SEPARATOR.finditer(text))):
+        name = text[separator.end():].rstrip(".!?").strip()
+        if action.tool == "play" and action.query and action.query.casefold().endswith(name.casefold()):
+            continue
+        room = _room_reference(name, aliases)
+        if room is None:
+            requested_media = media_key(action.query or "")
+            preceding_media = bool(requested_media and media_key(text[:separator.start()]).endswith(" " + requested_media))
+            explicit = action.tool != "play" or preceding_media or name.casefold().endswith(" room") or name.startswith("חדר ")
+            if explicit:
+                room = _room_reference(name, aliases, allow_unknown=True)
+        if room:
+            action.room = room
+            return
+    if action.tool != "play":
+        spoken = _detect_rooms_in_order(command, settings, rooms)
+        if len(spoken) == 1:
+            action.room = spoken[0]
+
+
+@dataclass
+class CommandTiming:
+    cache_ms: float = 0
+    fast_path_ms: float = 0
+    llm_ms: float = 0
+    sonos_ms: float = 0
+    route: str = "rejected"
+
+
+def _elapsed_ms(start: float) -> float:
+    return (perf_counter() - start) * 1000
 
 
 # ------------------------------------------------------------------
@@ -574,9 +752,9 @@ def create_app(
         try:
             payload = {
                 "model": cfg.ollama_model,
-                "messages": [{"role": "user", "content": "ok"}],
+                "messages": [],
                 "think": cfg.ollama_think,
-                "options": {"temperature": cfg.ollama_temperature, "num_ctx": cfg.ollama_num_ctx},
+                "options": {"num_ctx": cfg.ollama_num_ctx},
                 "stream": False,
                 "keep_alive": cfg.ollama_keep_alive,
             }
@@ -593,12 +771,31 @@ def create_app(
         except Exception as exc:
             logger.warning("Ollama pre-warm skipped (%s); keyword fallback active until ready.", exc)
 
+    def _known_voice_rooms(snapshot: HouseholdSnapshot) -> List[str]:
+        return sorted(set(cfg.speaker_ips) | set(snapshot.devices) | {cfg.default_room})
+
+    def _system_prompt(snapshot: HouseholdSnapshot, scenes: List[str]) -> str:
+        return _build_system_prompt(
+            cfg, _known_voice_rooms(snapshot), list(snapshot.favorite_titles), scenes,
+            catalog=snapshot.catalog, groups=snapshot.groups,
+        )
+
     async def refresh_context(fastapi_app: FastAPI, client: httpx.AsyncClient) -> None:
-        try:
-            await asyncio.to_thread(_active_service().refresh_household_cache)
-        except Exception:
-            logger.exception("Sonos household refresh failed")
-        fastapi_app.state.ollama_status = await _check_ollama_status(client)
+        async def refresh_sonos() -> None:
+            svc = _active_service()
+            try:
+                await asyncio.to_thread(svc.refresh_household_cache)
+            except Exception:
+                logger.exception("Sonos household refresh failed")
+            snapshot = svc.household_snapshot or _EMPTY_HOUSEHOLD
+            scenes = await asyncio.to_thread(SonosWorkflows(svc).list_scenes)
+            fastapi_app.state.scenes = [scene.name for scene in scenes.scenes]
+            fastapi_app.state.voice_prompt = (snapshot, _system_prompt(snapshot, fastapi_app.state.scenes))
+
+        async def refresh_ollama() -> None:
+            fastapi_app.state.ollama_status = await _check_ollama_status(client)
+
+        await asyncio.gather(refresh_sonos(), refresh_ollama())
 
     async def refresh_in_background(fastapi_app: FastAPI, client: httpx.AsyncClient) -> None:
         refresh_requested = fastapi_app.state.refresh_requested
@@ -743,67 +940,108 @@ def create_app(
             },
         )
 
+    @fastapi_app.middleware("http")
+    async def measure_command(request: Request, call_next):
+        if request.url.path != "/command":
+            return await call_next(request)
+        started = perf_counter()
+        timing = CommandTiming()
+        request.state.command_timing = timing
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            logger.info(
+                "voice_command route=%s http_status=%d cache_ms=%.3f fast_path_ms=%.3f "
+                "llm_ms=%.3f sonos_ms=%.3f total_ms=%.3f",
+                timing.route, status, timing.cache_ms, timing.fast_path_ms,
+                timing.llm_ms, timing.sonos_ms, _elapsed_ms(started),
+            )
+
     @fastapi_app.post("/command")
-    async def handle_command(req: CommandRequest):
-        cmd_text = _normalize_punctuation(req.command or "").strip()
+    async def handle_command(req: CommandRequest, request: Request):
+        timing: CommandTiming = request.state.command_timing
+        cmd_text = _normalize_punctuation(req.command).strip()
         if not cmd_text:
-            return {"reply": "Please provide a voice command.", "ok": False, "model_used": "validation"}
+            timing.route = "validation"
+            return {"reply": "Please provide a voice command.", "ok": False, "model_used": timing.route}
 
-        logger.info("Received command: %s", cmd_text)
+        started = perf_counter()
         svc = _active_service()
-        workflows = SonosWorkflows(svc)
-        client: httpx.AsyncClient = fastapi_app.state.ollama_client
+        snapshot = svc.household_snapshot or _EMPTY_HOUSEHOLD
+        known_rooms = _known_voice_rooms(snapshot)
+        timing.cache_ms = _elapsed_ms(started)
 
-        snapshot = svc.household_snapshot
-        discovered = snapshot.devices if snapshot else ()
-        known_rooms = sorted(set(cfg.speaker_ips) | set(discovered) | {cfg.default_room})
-
-        fast_actions = _fast_path_parse(cmd_text, cfg, known_rooms, snapshot.catalog if snapshot else None)
-        if fast_actions is not None:
-            actions = fast_actions
-            model_used = "fast-path"
-            logger.info("Fast-path actions: %s", [a.model_dump(exclude_none=True) for a in actions])
-        else:
-            favorites = list(snapshot.favorite_titles) if snapshot else []
-            scenes = [s.name for s in workflows.list_scenes().scenes]
-
-            model_used = cfg.ollama_model
+        started = perf_counter()
+        actions = _fast_path_parse(cmd_text, cfg, known_rooms, snapshot.catalog)
+        timing.fast_path_ms = _elapsed_ms(started)
+        timing.route = "fast-path"
+        if actions is None:
+            timing.route = cfg.ollama_model
+            started = perf_counter()
             try:
-                system_prompt = _build_system_prompt(cfg, known_rooms, favorites, scenes)
+                prompt_snapshot, prompt = fastapi_app.state.voice_prompt
+                if prompt_snapshot is not snapshot:
+                    # An explicit MCP Favorites refresh may publish between scheduled updates.
+                    prompt = _system_prompt(snapshot, fastapi_app.state.scenes)
+                    fastapi_app.state.voice_prompt = (snapshot, prompt)
                 payload = {
                     "model": cfg.ollama_model,
                     "messages": [
-                        {"role": "system", "content": system_prompt},
+                        {"role": "system", "content": prompt},
                         {"role": "user", "content": cmd_text},
                     ],
                     "think": cfg.ollama_think,
-                    "format": VoiceActionPlan.model_json_schema(),
+                    "format": _VOICE_PLAN_SCHEMA,
                     "options": {
                         "temperature": cfg.ollama_temperature,
                         "num_ctx": cfg.ollama_num_ctx,
+                        "num_predict": cfg.ollama_num_predict,
                     },
                     "stream": False,
                     "keep_alive": cfg.ollama_keep_alive,
                 }
-                res = await client.post(cfg.ollama_url, json=payload)
-                res.raise_for_status()
-                content = res.json().get("message", {}).get("content", "{}")
-                logger.info("LLM JSON: %s", content)
-                actions = _parse_llm_actions(content, cmd_text, cfg, known_rooms)
-            except Exception as exc:
-                logger.warning("LLM translation fallback triggered (%r); using keyword parser.", exc)
-                actions = fallback_keyword_parse(cmd_text, cfg, known_rooms)
-                model_used = "keyword-fallback"
+                client: httpx.AsyncClient = fastapi_app.state.ollama_client
+                async with asyncio.timeout(cfg.ollama_inference_timeout):
+                    response = await client.post(cfg.ollama_url, json=payload)
+                    response.raise_for_status()
+                    content = response.json()["message"]["content"]
+                    actions = VoiceActionPlan.model_validate_json(content).actions
+            except (TimeoutError, ValueError, TypeError, KeyError, httpx.HTTPError) as exc:
+                logger.warning("Ollama translation unavailable (%s)", type(exc).__name__)
+                timing.route = "keyword-fallback"
+                try:
+                    actions = [] if _COMPOUND_ACTION.search(cmd_text) or _CAUTIOUS_FALLBACK.search(cmd_text) else (
+                        fallback_keyword_parse(cmd_text, cfg, known_rooms)
+                    )
+                except ValueError:
+                    actions = []
+            finally:
+                timing.llm_ms = _elapsed_ms(started)
 
+        if not actions:
+            return {
+                "reply": "I couldn't understand that Sonos command.",
+                "ok": False, "error_code": "invalid_command", "model_used": timing.route,
+            }
+
+        if len(actions) == 1 and timing.route != "fast-path":
+            _preserve_spoken_room(actions[0], cmd_text, cfg, known_rooms)
         replies: List[str] = []
+        workflows = SonosWorkflows(svc)
+        started = perf_counter()
         try:
             for action in actions:
-                reply = await asyncio.to_thread(_execute_voice_action, action, svc, workflows)
+                reply = await asyncio.to_thread(
+                    _execute_voice_action, action, svc, workflows, snapshot, cmd_text, single_action=len(actions) == 1,
+                )
                 replies.append(reply)
             return {
-                "reply": " ".join(replies),
+                "reply": replies[0] if len(replies) == 1 else ". ".join(reply.rstrip(".") for reply in replies) + ".",
                 "ok": True,
-                "model_used": model_used,
+                "model_used": timing.route,
                 "actions_executed": len(replies),
             }
         except SonosServiceError as exc:
@@ -812,16 +1050,18 @@ def create_app(
                 "reply": str(exc),
                 "ok": False,
                 "error_code": exc.code,
-                "model_used": model_used,
+                "model_used": timing.route,
             }
         except Exception:
             logger.exception("Unexpected error executing voice command")
             return {
-                "reply": "Sorry, the Sonos command failed due to an internal error.",
+                "reply": "The Sonos command failed due to an internal error.",
                 "ok": False,
                 "error_code": "internal_error",
-                "model_used": model_used,
+                "model_used": timing.route,
             }
+        finally:
+            timing.sonos_ms = _elapsed_ms(started)
 
     # Mount MCP Streamable HTTP app at root (exposes /mcp without shadowing /health or /command)
     fastapi_app.mount("/", mcp_http_app)

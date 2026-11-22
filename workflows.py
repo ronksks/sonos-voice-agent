@@ -40,6 +40,7 @@ from models import (
     VolumeResult,
 )
 from sonos_service import (
+    HouseholdSnapshot,
     MediaNotFoundError,
     SonosService,
     SonosServiceError,
@@ -105,6 +106,8 @@ class SonosWorkflows:
         speech_enhancement: Optional[bool] = None,
         sub_gain: Optional[int] = None,
         surround_level: Optional[int] = None,
+        include_state: bool = True,
+        snapshot: Optional[HouseholdSnapshot] = None,
     ) -> ActionResult:
         """Configure Sonos soundbar (Arc / Beam / Ray) Night Mode, Speech Enhancement, Sub, and Surround gain."""
         if all(v is None for v in (night_mode, speech_enhancement, sub_gain, surround_level)):
@@ -115,8 +118,9 @@ class SonosWorkflows:
 
         def _op(resolved_room: str, speaker: Any) -> ActionResult:
             if not _is_soundbar(speaker):
+                devices = snapshot.devices if snapshot is not None else self.service.registry.discover()
                 soundbars = [
-                    r for r, spk in sorted(self.service.registry.discover().items()) if _is_soundbar(spk)
+                    r for r, spk in sorted(devices.items()) if _is_soundbar(spk)
                 ]
                 hint = f" Soundbar rooms: {soundbars}." if soundbars else ""
                 raise UnsupportedOperationError(
@@ -151,11 +155,11 @@ class SonosWorkflows:
                 action="configure_tv_audio",
                 room=resolved_room,
                 message=f"Updated TV audio on {resolved_room}: {', '.join(changes)}.",
-                state=self.service._build_room_state(resolved_room, speaker),
+                state=self.service._build_room_state(resolved_room, speaker) if include_state else None,
                 details=settings_out.model_dump(exclude_none=True),
             )
 
-        return self.service._run_with_recovery(room, _op)
+        return self.service._run_with_recovery(room, _op, snapshot=snapshot)
 
     # ------------------------------------------------------------------
     # 2. Seamless Audio / TV Handoff ("Follow Me")
@@ -447,7 +451,10 @@ class SonosWorkflows:
     # 5. Native Sonos Sleep Timer
     # ------------------------------------------------------------------
 
-    def set_sleep_timer(self, room: Optional[str] = None, minutes: Optional[int] = None) -> SleepTimerResult:
+    def set_sleep_timer(
+        self, room: Optional[str] = None, minutes: Optional[int] = None, *,
+        snapshot: Optional[HouseholdSnapshot] = None,
+    ) -> SleepTimerResult:
         """Set or cancel a native Sonos sleep timer on a room's group coordinator."""
         if minutes is not None and minutes < 0:
             raise SonosServiceError("Sleep timer minutes must be >= 0 (or null to cancel).", code="invalid_parameters")
@@ -475,7 +482,7 @@ class SonosWorkflows:
                 message=f"Sleep timer set for {minutes} minute(s) on {resolved_room}.",
             )
 
-        return self.service._run_with_recovery(room, _op)
+        return self.service._run_with_recovery(room, _op, snapshot=snapshot)
 
     # ------------------------------------------------------------------
     # 6. Snapshot & Restore Announcements / Chimes

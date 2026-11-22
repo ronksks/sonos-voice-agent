@@ -159,7 +159,7 @@ def _parse_csv_list(raw: str) -> List[str]:
     return [item.strip() for item in (raw or "").split(",") if item.strip()]
 
 
-def _parse_keep_alive(raw: Optional[str], default: str = "10m") -> int | str:
+def _parse_keep_alive(raw: Optional[str], default: str = "24h") -> int | str:
     text = (raw or "").strip()
     if not text:
         return default
@@ -186,6 +186,7 @@ class Settings:
     favorites_cache_ttl_seconds: int = 300
     voice_cache_refresh_seconds: float = 60.0
     apple_music_country: str = "IL"
+    apple_music_search_enabled: bool = True
 
     # Volume guardrails
     max_volume_by_room: Dict[str, int] = field(default_factory=dict)
@@ -200,7 +201,9 @@ class Settings:
     ollama_connect_timeout: float = 3.0
     ollama_num_ctx: int = 4096
     ollama_temperature: float = 0.1
-    ollama_keep_alive: int | str = "10m"
+    ollama_keep_alive: int | str = "24h"
+    ollama_num_predict: int = 192
+    ollama_inference_timeout: float = 0.5
     ollama_think: bool = False
 
     # Security & runtime
@@ -240,6 +243,7 @@ def load_settings(env: Optional[Dict[str, str]] = None) -> Settings:
         favorites_cache_ttl_seconds=int(source.get("FAVORITES_CACHE_TTL_SECONDS", "300")),
         voice_cache_refresh_seconds=max(0.01, float(source.get("VOICE_CACHE_REFRESH_SECONDS", "60"))),
         apple_music_country=source.get("APPLE_MUSIC_COUNTRY", "IL").strip().upper() or "IL",
+        apple_music_search_enabled=source.get("APPLE_MUSIC_SEARCH_ENABLED", "true").strip().lower() in ("1", "true", "yes"),
         max_volume_by_room=_parse_max_volumes(source.get("MAX_VOLUME_BY_ROOM", "")),
         quiet_hours_start=_parse_optional_hour(source.get("QUIET_HOURS_START")),
         quiet_hours_end=_parse_optional_hour(source.get("QUIET_HOURS_END")),
@@ -250,7 +254,9 @@ def load_settings(env: Optional[Dict[str, str]] = None) -> Settings:
         ollama_connect_timeout=float(source.get("OLLAMA_CONNECT_TIMEOUT", "3.0")),
         ollama_num_ctx=int(source.get("OLLAMA_NUM_CTX", "4096")),
         ollama_temperature=float(source.get("OLLAMA_TEMPERATURE", "0.1")),
-        ollama_keep_alive=_parse_keep_alive(source.get("OLLAMA_KEEP_ALIVE"), "10m"),
+        ollama_keep_alive=_parse_keep_alive(source.get("OLLAMA_KEEP_ALIVE")),
+        ollama_num_predict=max(32, int(source.get("OLLAMA_NUM_PREDICT", "192"))),
+        ollama_inference_timeout=max(0.01, float(source.get("OLLAMA_INFERENCE_TIMEOUT", "0.5"))),
         ollama_think=source.get("OLLAMA_THINK", "false").strip().lower() in ("1", "true", "yes"),
         sonos_api_key=api_key,
         allowed_origins=_parse_csv_list(source.get("ALLOWED_ORIGINS", "")),
