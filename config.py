@@ -184,6 +184,7 @@ class Settings:
     probe_timeout: float = 2.0
     cache_ttl_seconds: int = 180
     favorites_cache_ttl_seconds: int = 300
+    voice_cache_refresh_seconds: float = 60.0
     apple_music_country: str = "IL"
 
     # Volume guardrails
@@ -237,6 +238,7 @@ def load_settings(env: Optional[Dict[str, str]] = None) -> Settings:
         probe_timeout=float(source.get("PROBE_TIMEOUT", "2.0")),
         cache_ttl_seconds=int(source.get("CACHE_TTL_SECONDS", "180")),
         favorites_cache_ttl_seconds=int(source.get("FAVORITES_CACHE_TTL_SECONDS", "300")),
+        voice_cache_refresh_seconds=max(0.01, float(source.get("VOICE_CACHE_REFRESH_SECONDS", "60"))),
         apple_music_country=source.get("APPLE_MUSIC_COUNTRY", "IL").strip().upper() or "IL",
         max_volume_by_room=_parse_max_volumes(source.get("MAX_VOLUME_BY_ROOM", "")),
         quiet_hours_start=_parse_optional_hour(source.get("QUIET_HOURS_START")),

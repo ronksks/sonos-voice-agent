@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import socket
 from typing import Any, Dict, List, Optional
+import httpx
+import pytest
+import requests
 from soco.exceptions import NotSupportedException, SoCoSlaveException, SoCoUPnPException
 
 
@@ -408,3 +412,42 @@ def build_fake_household() -> Dict[str, FakeSoCo]:
         "kids_room": kids_room,
         "bedroom": bedroom,
     }
+
+
+@pytest.fixture(autouse=True)
+def block_live_transports(monkeypatch):
+    """Fail a test even if application error handling catches an attempted network call."""
+    attempts = []
+    connect = socket.socket.connect
+    connect_ex = socket.socket.connect_ex
+    getaddrinfo = socket.getaddrinfo
+
+    def blocked(*args, **kwargs):
+        attempts.append("outbound HTTP or UDP")
+        raise AssertionError("Use in-memory Sonos doubles and HTTP mock transports.")
+
+    def allow_internal_loopback(method):
+        def checked(sock, address):
+            # Windows asyncio uses an internal TCP socket pair.
+            if not isinstance(address, tuple) or address[0] not in {"127.0.0.1", "::1"}:
+                attempts.append(address)
+                raise AssertionError(f"Unexpected network connection to {address!r}")
+            return method(sock, address)
+
+        return checked
+
+    def local_addresses(host, *args, **kwargs):
+        if host not in {None, "127.0.0.1", "::1", "localhost"}:
+            attempts.append(host)
+            raise AssertionError(f"Unexpected DNS lookup for {host!r}")
+        return getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(requests.sessions.Session, "send", blocked)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", blocked)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", blocked)
+    monkeypatch.setattr(socket.socket, "sendto", blocked)
+    monkeypatch.setattr(socket.socket, "connect", allow_internal_loopback(connect))
+    monkeypatch.setattr(socket.socket, "connect_ex", allow_internal_loopback(connect_ex))
+    monkeypatch.setattr(socket, "getaddrinfo", local_addresses)
+    yield
+    assert not attempts, f"Tests attempted to use real transports: {attempts!r}"

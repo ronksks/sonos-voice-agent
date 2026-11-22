@@ -513,6 +513,23 @@ def create_app(
         except Exception as exc:
             logger.warning("Ollama pre-warm skipped (%s); keyword fallback active until ready.", exc)
 
+    async def refresh_context(fastapi_app: FastAPI, client: httpx.AsyncClient) -> None:
+        try:
+            await asyncio.to_thread(_active_service().refresh_household_cache)
+        except Exception:
+            logger.exception("Sonos household refresh failed")
+        fastapi_app.state.ollama_status = await _check_ollama_status(client)
+
+    async def refresh_in_background(fastapi_app: FastAPI, client: httpx.AsyncClient) -> None:
+        refresh_requested = fastapi_app.state.refresh_requested
+        while True:
+            try:
+                await asyncio.wait_for(refresh_requested.wait(), timeout=cfg.voice_cache_refresh_seconds)
+            except TimeoutError:
+                pass
+            refresh_requested.clear()
+            await refresh_context(fastapi_app, client)
+
     # Mount MCP Streamable HTTP on /mcp (host/origin checks enforced by our unified middleware below)
     mcp_http_app = mcp_server_module.mcp.streamable_http_app(
         streamable_http_path="/mcp",
@@ -535,28 +552,21 @@ def create_app(
         fastapi_app.state.ollama_client = client
         fastapi_app.state.settings = cfg
 
-        # Non-blocking warm discovery + favorites cache population
-        svc = _active_service()
-        try:
-            devices = await asyncio.to_thread(svc.registry.discover, False)
-            logger.info("Startup discovered visible speakers: %s", sorted(devices.keys()))
-            if devices:
-                await asyncio.to_thread(svc.get_favorite_titles, False)
-        except Exception as exc:
-            logger.warning("Startup discovery deferred: %s", exc)
-
-        warmup_task: Optional[asyncio.Task[Any]] = None
+        fastapi_app.state.refresh_requested = asyncio.Event()
+        tasks = []
         if enable_warmup:
-            warmup_task = asyncio.create_task(_warmup_ollama(client), name="ollama-warmup")
-
-        async with mcp_server_module.mcp.session_manager.run():
-            try:
+            tasks.append(asyncio.create_task(_warmup_ollama(client), name="ollama-warmup"))
+        try:
+            await refresh_context(fastapi_app, client)
+            tasks.append(asyncio.create_task(refresh_in_background(fastapi_app, client), name="household-refresh"))
+            async with mcp_server_module.mcp.session_manager.run():
                 yield
-            finally:
-                if warmup_task is not None and not warmup_task.done():
-                    warmup_task.cancel()
-                if owns_client:
-                    await client.aclose()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if owns_client:
+                await client.aclose()
 
     fastapi_app = FastAPI(title="Sonos MCP & Voice Agent", version="3.0.0", lifespan=lifespan)
 
@@ -614,12 +624,17 @@ def create_app(
         refresh: bool = Query(default=False),
     ):
         svc = _active_service()
-        client: httpx.AsyncClient = fastapi_app.state.ollama_client
-        ollama_info, devices = await asyncio.gather(
-            _check_ollama_status(client),
-            asyncio.to_thread(svc.registry.discover, refresh),
+        if refresh:
+            fastapi_app.state.refresh_requested.set()
+        snapshot = svc.household_snapshot
+        ollama_info = fastapi_app.state.ollama_status
+        speakers = sorted(snapshot.devices) if snapshot else []
+        cache = svc.registry.cache_info()
+        cache.update(
+            cached_rooms=speakers,
+            favorites_count=len(snapshot.favorite_titles) if snapshot else 0,
+            groups=dict(snapshot.groups) if snapshot else {},
         )
-        speakers = sorted(devices.keys())
 
         issues: List[str] = []
         if not speakers:
@@ -641,7 +656,7 @@ def create_app(
                 "model_available": ollama_info["model_available"],
                 "think_disabled": not cfg.ollama_think,
                 "discovered_speakers": speakers,
-                "cache": svc.registry.cache_info(),
+                "cache": cache,
                 "mcp_endpoint": "/mcp",
                 "auth_enabled": bool(cfg.sonos_api_key),
                 "issues": issues,
@@ -659,9 +674,9 @@ def create_app(
         workflows = SonosWorkflows(svc)
         client: httpx.AsyncClient = fastapi_app.state.ollama_client
 
-        # Uses cached topology & favorites (zero redundant SSDP scans!)
-        discovered = await asyncio.to_thread(svc.registry.discover, False)
-        known_rooms = sorted(set(cfg.speaker_ips.keys()) | set(discovered.keys()) | {cfg.default_room})
+        snapshot = svc.household_snapshot
+        discovered = snapshot.devices if snapshot else ()
+        known_rooms = sorted(set(cfg.speaker_ips) | set(discovered) | {cfg.default_room})
 
         fast_actions = _fast_path_parse(cmd_text, cfg, known_rooms)
         if fast_actions is not None:
@@ -669,7 +684,7 @@ def create_app(
             model_used = "fast-path"
             logger.info("Fast-path actions: %s", [a.model_dump(exclude_none=True) for a in actions])
         else:
-            favorites = await asyncio.to_thread(svc.get_favorite_titles, False)
+            favorites = list(snapshot.favorite_titles) if snapshot else []
             scenes = [s.name for s in workflows.list_scenes().scenes]
 
             model_used = cfg.ollama_model

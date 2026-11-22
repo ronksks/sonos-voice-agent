@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from datetime import datetime
+from types import MappingProxyType
 import difflib
 import logging
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar
 
 import requests
 import soco
@@ -177,6 +179,20 @@ def _should_replace_room_entry(existing: Any, candidate: Any) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class HouseholdSnapshot:
+    """One publication of the routing data used by voice and MCP."""
+
+    devices: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    room_names: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    favorites: tuple[Any, ...] = ()
+
+    @property
+    def favorite_titles(self) -> tuple[str, ...]:
+        return tuple(str(item.title) for item in self.favorites if getattr(item, "title", None))
+
+
 class SpeakerRegistry:
     """Thread-safe Sonos speaker discovery, unicast topology expansion, and TTL caching."""
 
@@ -246,7 +262,7 @@ class SpeakerRegistry:
         if room_key not in devices or _should_replace_room_entry(devices[room_key], speaker):
             devices[room_key] = speaker
 
-    def discover(self, force_refresh: bool = False) -> Dict[str, Any]:
+    def discover(self, force_refresh: bool = False, *, preserve_on_empty: bool = False) -> Dict[str, Any]:
         """Discover visible Sonos speakers using static seeds, unicast visible_zones, and SSDP fallback."""
         now = self._clock()
         with self._lock:
@@ -346,6 +362,8 @@ class SpeakerRegistry:
                 self._cache_ts = self._clock()
                 self._last_discovery_source = "+".join(source_tags) or "unknown"
             elif force_refresh:
+                if preserve_on_empty:
+                    return {}
                 self._by_room = {}
                 self._by_uid = {}
                 self._cache_ts = 0.0
@@ -401,7 +419,9 @@ class SonosService:
         self._thread_local = threading.local()
         self._favorites_lock = threading.RLock()
         self._favorites_cache: List[Any] = []
-        self._favorites_ts: float = 0.0
+        self._favorites_ts: Optional[float] = None
+        self._household_snapshot: Optional[HouseholdSnapshot] = None
+        self._household_refresh_lock = threading.Lock()
 
     def _get_requests_session(self) -> requests.Session:
         session = getattr(self._thread_local, "session", None)
@@ -412,10 +432,66 @@ class SonosService:
 
     def reset_caches(self) -> None:
         """Clear both speaker topology and favorites caches."""
-        self.registry.invalidate()
-        with self._favorites_lock:
-            self._favorites_cache = []
-            self._favorites_ts = 0.0
+        with self._household_refresh_lock:
+            self.registry.invalidate()
+            self._household_snapshot = None
+            with self._favorites_lock:
+                self._favorites_cache = []
+                self._favorites_ts = None
+
+    @property
+    def household_snapshot(self) -> Optional[HouseholdSnapshot]:
+        return self._household_snapshot
+
+    def refresh_household_cache(self) -> HouseholdSnapshot:
+        """Gather read-only household data and publish it without blocking readers."""
+        with self._household_refresh_lock:
+            previous = self._household_snapshot or HouseholdSnapshot()
+            devices = self.registry.discover(force_refresh=True, preserve_on_empty=True)
+            if not devices:
+                self._household_snapshot = previous
+                return previous
+
+            room_names = {}
+            groups: dict[str, list[str]] = {}
+            rooms_by_uid = {getattr(speaker, "uid", None): room for room, speaker in devices.items()}
+            previous_coordinators = {
+                member: coordinator for coordinator, members in previous.groups for member in members
+            }
+            for room, speaker in sorted(devices.items()):
+                try:
+                    room_names[room] = str(speaker.player_name)
+                except Exception:
+                    room_names[room] = previous.room_names.get(room, room.replace("_", " ").title())
+                try:
+                    coordinator = _get_coordinator(speaker)
+                    coordinator_room = rooms_by_uid.get(getattr(coordinator, "uid", None), room)
+                except Exception:
+                    coordinator_room = previous_coordinators.get(room, room)
+                    if coordinator_room not in devices:
+                        coordinator_room = room
+                groups.setdefault(coordinator_room, []).append(room)
+
+            seed = devices.get(self.settings.default_room) or next(iter(devices.values()))
+            try:
+                favorites = tuple(seed.music_library.get_sonos_favorites())
+            except Exception as exc:
+                logger.warning("Failed to refresh Sonos Favorites: %s", exc)
+                with self._favorites_lock:
+                    favorites = tuple(self._favorites_cache)
+            else:
+                with self._favorites_lock:
+                    self._favorites_cache = list(favorites)
+                    self._favorites_ts = self._clock()
+
+            snapshot = HouseholdSnapshot(
+                devices=MappingProxyType(devices),
+                room_names=MappingProxyType(room_names),
+                groups=tuple((coordinator, tuple(members)) for coordinator, members in sorted(groups.items())),
+                favorites=favorites,
+            )
+            self._household_snapshot = snapshot
+            return snapshot
 
     def _run_with_recovery(
         self,
@@ -626,7 +702,8 @@ class SonosService:
             groups = [GroupTopology(coordinator=single.coordinator, members=single.group_members, state=single.state)]
             return HouseholdState(default_room=self.settings.default_room, rooms=[single], groups=groups)
 
-        devices = self.registry.discover(force_refresh=False)
+        snapshot = self.household_snapshot
+        devices = snapshot.devices if snapshot is not None else self.registry.discover(force_refresh=False)
         if not devices:
             devices = self.registry.discover(force_refresh=True)
         if not devices:
@@ -689,11 +766,17 @@ class SonosService:
 
     def get_favorites(self, force_refresh: bool = False) -> List[Any]:
         """Fetch and TTL-cache Sonos Favorites to avoid repeated UPnP round-trips."""
+        snapshot = self.household_snapshot
+        if snapshot is not None:
+            if force_refresh:
+                snapshot = self.refresh_household_cache()
+            return list(snapshot.favorites)
+
         now = self._clock()
         with self._favorites_lock:
             if (
                 not force_refresh
-                and self._favorites_cache
+                and self._favorites_ts is not None
                 and (now - self._favorites_ts) < self.settings.favorites_cache_ttl_seconds
             ):
                 return list(self._favorites_cache)
