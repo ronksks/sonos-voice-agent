@@ -109,7 +109,7 @@ def test_command_endpoint_falls_back_when_ollama_unreachable():
     app = create_app(settings, service=svc, ollama_client=ollama, enable_warmup=False)
     try:
         with TestClient(app) as client:
-            resp = client.post("/command", json={"command": "תעצור בסלון"})
+            resp = client.post("/command", json={"command": "Could you תעצור בסלון"})
             body = resp.json()
             assert resp.status_code == 200
             assert body["ok"] is True
@@ -312,7 +312,7 @@ def test_command_endpoint_sends_configured_ollama_keep_alive():
     app = create_app(settings, service=svc, ollama_client=ollama, enable_warmup=False)
     try:
         with TestClient(app) as client:
-            resp = client.post("/command", json={"command": "pause living room"})
+            resp = client.post("/command", json={"command": "Could you pause living room"})
             assert resp.status_code == 200
             assert resp.json()["ok"] is True
         assert len(captured_payloads) == 1
@@ -336,7 +336,7 @@ def test_command_endpoint_sends_configured_ollama_keep_alive():
     app_override = create_app(settings_override, service=svc_override, ollama_client=ollama_override, enable_warmup=False)
     try:
         with TestClient(app_override) as client_override:
-            resp_override = client_override.post("/command", json={"command": "pause living room"})
+            resp_override = client_override.post("/command", json={"command": "Could you pause living room"})
             assert resp_override.status_code == 200
             assert resp_override.json()["ok"] is True
         assert len(captured_override) == 1

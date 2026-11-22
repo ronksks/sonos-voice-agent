@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from functools import lru_cache
 import hmac
 import json
 import logging
 import re
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Query, Request
@@ -24,6 +25,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
 from config import Settings, load_settings, normalize_room_name
+from media_resolver import FavoriteCatalog
 import server as mcp_server_module
 from sonos_service import SonosService, SonosServiceError, get_service, reset_service
 from workflows import SonosWorkflows
@@ -111,63 +113,6 @@ _STATUS_PHRASES: tuple[str, ...] = (
     "מה המצב",
 )
 
-_FAST_PATH_BLOCKED_WORDS: tuple[str, ...] = (
-    "and",
-    "then",
-    "also",
-    "play",
-    "pause",
-    "stop",
-    "next",
-    "previous",
-    "skip",
-    "volume",
-    "louder",
-    "quieter",
-    "softer",
-    "mute",
-    "unmute",
-    "group",
-    "ungroup",
-    "join",
-    "unjoin",
-    "timer",
-    "sleep",
-    "tv",
-    "hdmi",
-    "line in",
-    "line-in",
-    "night mode",
-    "speech enhancement",
-    "scene",
-    "עצור",
-    "תעצור",
-    "הפסק",
-    "תפסיק",
-    "נגן",
-    "תנגן",
-    "שים",
-    "תשים",
-    "ווליום",
-    "עוצמה",
-    "תגביר",
-    "הגבר",
-    "תנמיך",
-    "הנמך",
-    "השתק",
-    "תשתיק",
-    "חבר",
-    "תאחד",
-    "הפרד",
-    "תפריד",
-    "טיימר",
-    "טלוויזיה",
-    "מצב לילה",
-    "וגם",
-    "ואז",
-)
-
-
 def _normalize_punctuation(text: str) -> str:
     """Normalize smart/curly quotes & apostrophes (e.g., iOS U+2019) to ASCII."""
     return (text or "").translate(_PUNCT_TRANS)
@@ -242,21 +187,156 @@ def _strip_room_and_play_tokens(command: str, settings: Settings, known_rooms: L
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _fast_path_parse(command: str, settings: Settings, known_rooms: List[str]) -> Optional[List[VoiceAction]]:
-    """Deterministic fast-path for unambiguous read-only status queries."""
-    cmd = _normalize_punctuation(command).lower().strip()
-    if not cmd:
+
+_SIMPLE_COMMANDS = (
+    ("get_status", r"status|what(?:'s|s| is) (?:playing|on)|now playing|currently playing|is anything playing|מה (?:המצב|מתנגן|מנגן)|מצב", {}),
+    ("pause", r"pause(?: (?:the )?(?:music|playback))?|השהה|תשהה", {}),
+    ("stop", r"stop(?: (?:the )?(?:music|playback))?|(?:ת)?עצור(?: את הניגון)?|הפסק|תפסיק", {}),
+    ("next", r"next(?: (?:track|song))?|skip(?: (?:this|the) (?:track|song))?|דלג|(?:ה?שיר )?הבא", {}),
+    ("previous", r"prev(?:ious)?(?: (?:track|song))?|(?:ה?שיר )?ה?קודם", {}),
+    ("mute", r"unmute|בטל השתקה|בטל את ההשתקה", {"mute": False}),
+    ("mute", r"mute|(?:ת)?השתק|תשתיק", {"mute": True}),
+    ("ungroup", r"ungroup|unjoin|separate|תפריד|הפרד", {}),
+    ("play", r"resume(?: playback)?|continue(?: playback)?|המשך(?: בניגון)?", {"source": "resume"}),
+)
+
+_SIMPLE_PATTERNS = tuple(
+    (tool, re.compile(rf"(?:{verbs})(?:\s+(.+))?$", re.IGNORECASE), fields)
+    for tool, verbs, fields in _SIMPLE_COMMANDS
+)
+_GROUP_COMMAND = re.compile(r"^(?:group|join|חבר|תאחד|קבץ)\s+(.+)$", re.IGNORECASE)
+_GROUP_SEPARATOR = re.compile(r"\s+(?:with\s+|to\s+|and\s+|עם\s+|ל(?=[א-ת]))", re.IGNORECASE)
+_MEDIA_ROOM_SEPARATOR = re.compile(r"\s+(?:(?:in|on)\s+|ב(?=[א-ת]))", re.IGNORECASE)
+_ROOM_PREPOSITION = re.compile(r"^(?:(?:in|on|for|to|from)\s+)", re.IGNORECASE)
+_ROOM_WORDS = re.compile(r"(?:the\s+|את\s+)?([\w -]+)$", re.IGNORECASE)
+_ROOM_BOUNDARY = re.compile(r"\b(?:and|then|also|if|when|unless|וגם|ואז|אם|כאשר)\b|[,;]", re.IGNORECASE)
+_MEDIA_SOURCE = re.compile(r"\b(?:apple music|on sonos|sonos favorites|אפל מיוזיק)\b", re.IGNORECASE)
+_COMPOUND_ACTION = re.compile(
+    r"(?:[,;]\s*|\b(?:and then|then|and|also|ואז|וגם)\s+)"
+    r"(?:please\s+)?(?:play|put on|pause|stop|mute|unmute|next|previous|skip|set|group|ungroup|turn|"
+    r"תנגן|נגן|שים|תעצור|עצור|השהה|השתק|תשתיק|תגביר|תנמיך|חבר|הפרד|ווליום)\b",
+    re.IGNORECASE,
+)
+_VOLUME_DELTA = (
+    (1, re.compile(r"^(?:volume up|louder|turn (?:the )?volume up|turn up(?: (?:the )?volume)?|(?:הגבר|תגביר)(?: (?:את )?ה?(?:ווליום|עוצמה))?)(?:\s+by\s+(\d+)%?)?(?:\s+(.+))?$", re.IGNORECASE)),
+    (-1, re.compile(r"^(?:volume down|quieter|softer|turn (?:the )?volume down|turn down(?: (?:the )?volume)?|(?:הנמך|תנמיך)(?: (?:את )?ה?(?:ווליום|עוצמה))?)(?:\s+by\s+(\d+)%?)?(?:\s+(.+))?$", re.IGNORECASE)),
+)
+_VOLUME_SET = re.compile(
+    r"^(?:(?:set\s+)?(?:the\s+)?volume\s+(?:to\s+)?|(?:(?:הגדר|שים|תגדיר)\s+)?(?:ווליום|עוצמה)\s+(?:ל[-־\s]?)?)"
+    r"(\d{1,3})\s*%?(?:\s+(.+))?$", re.IGNORECASE
+)
+_VOLUME_ROOM_FIRST = re.compile(
+    r"^(?:set\s+)?(?:the\s+)?volume\s+(.+?)\s+to\s+(\d{1,3})\s*%?$", re.IGNORECASE
+)
+
+
+@lru_cache(maxsize=32)
+def _room_alias_index(rooms: tuple[str, ...], aliases: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    index = dict(aliases)
+    for room in rooms:
+        index[room] = room
+        index[room.replace("_", " ")] = room
+    return index
+
+
+def _room_reference(raw: str, aliases: Mapping[str, str], *, allow_unknown: bool = False) -> Optional[str]:
+    text = re.sub(r"\s+", " ", raw.strip().casefold())
+    text = _ROOM_PREPOSITION.sub("", text)
+    match = _ROOM_WORDS.fullmatch(text)
+    if not match or _ROOM_BOUNDARY.search(text):
         return None
-    if "," in cmd or ";" in cmd or re.search(r"(?:^|\s)ו(?=\w)", cmd):
+    name = match.group(1)
+    normalized = normalize_room_name(name)
+    candidate = aliases.get(name) or aliases.get(normalized)
+    if candidate:
+        return candidate
+    if len(name) > 1 and re.match(r"^[בל][א-ת]", name):
+        return aliases.get(name[1:]) or (normalize_room_name(name[1:]) if allow_unknown else None)
+    return normalized if allow_unknown else None
+
+
+def _unqualified_play(query: str) -> bool:
+    return not (_MEDIA_SOURCE.search(query) or _COMPOUND_ACTION.search(query))
+
+
+def _play_fast_path(
+    query: str, default_room: str, aliases: Mapping[str, str], catalog: FavoriteCatalog
+) -> Optional[VoiceAction]:
+    query = re.sub(r"^את\s+", "", query.strip())
+    if not query:
+        return VoiceAction(tool="play", source="resume", room=default_room)
+    if title := catalog.exact(query):
+        return VoiceAction(tool="play", source="favorite", room=default_room, query=title)
+    if not _unqualified_play(query):
         return None
-    if _match_any_word(cmd, _FAST_PATH_BLOCKED_WORDS):
-        return None
-    if _match_any_word(cmd, _STATUS_PHRASES):
-        detected_rooms = _detect_rooms_in_order(cmd, settings, known_rooms)
-        room = detected_rooms[0] if detected_rooms else settings.default_room
-        return [VoiceAction(tool="get_status", room=room)]
+    if room := _room_reference(query, aliases):
+        return VoiceAction(tool="play", source="resume", room=room)
+
+    # Prefer explicit known room suffixes while keeping room words inside the title.
+    for separator in reversed(list(_MEDIA_ROOM_SEPARATOR.finditer(query))):
+        room_text = query[separator.end():]
+        media = query[:separator.start()].strip()
+        if _ROOM_BOUNDARY.search(room_text):
+            continue
+        if room := _room_reference(room_text, aliases):
+            title = catalog.resolve(media)
+            return VoiceAction(tool="play", source="favorite", room=room, query=title) if title else None
+        # A saved title followed by an unknown room should report the invalid target.
+        if (title := catalog.resolve(media)) and (room := _room_reference(room_text, aliases, allow_unknown=True)):
+            return VoiceAction(tool="play", source="favorite", room=room, query=title)
+    if _ROOM_PREPOSITION.match(query):
+        if room := _room_reference(query, aliases, allow_unknown=True):
+            return VoiceAction(tool="play", source="resume", room=room)
+    if title := catalog.resolve(query):
+        return VoiceAction(tool="play", source="favorite", room=default_room, query=title)
     return None
 
+
+def _fast_path_parse(
+    command: str, settings: Settings, known_rooms: List[str], catalog: Optional[FavoriteCatalog] = None
+) -> Optional[List[VoiceAction]]:
+    """Parse one fully understood action without calling either Sonos or Ollama."""
+    cmd = _normalize_punctuation(command).strip().rstrip(".!?").strip()
+    cmd = re.sub(r"^please\s+", "", cmd, flags=re.IGNORECASE)
+    if not cmd:
+        return None
+    aliases = _room_alias_index(tuple(known_rooms), tuple(settings.room_synonyms.items()))
+
+    def action_room(text: Optional[str]) -> Optional[str]:
+        if not text:
+            return settings.default_room
+        return _room_reference(text, aliases, allow_unknown=bool(_ROOM_PREPOSITION.match(text)))
+
+    if play := _PLAY_PREFIX_RE.match(cmd):
+        action = _play_fast_path(
+            cmd[play.end():], settings.default_room, aliases, catalog if catalog is not None else _EMPTY_CATALOG
+        )
+        return [action] if action else None
+    if group := _GROUP_COMMAND.match(cmd):
+        rooms = _GROUP_SEPARATOR.split(group[1], maxsplit=1)
+        if len(rooms) == 2:
+            member = _room_reference(rooms[0], aliases)
+            target = _room_reference(rooms[1], aliases)
+            if member and target and member != target:
+                return [VoiceAction(tool="group", room=member, target_room=target)]
+        return None
+    if _ROOM_BOUNDARY.search(cmd) or _CANCEL_TIMER_RE.search(cmd):
+        return None
+
+    for tool, pattern, fields in _SIMPLE_PATTERNS:
+        if (match := pattern.fullmatch(cmd)) and (room := action_room(match[1])):
+            return [VoiceAction(tool=tool, room=room, **fields)]
+    for sign, pattern in _VOLUME_DELTA:
+        if (match := pattern.fullmatch(cmd)) and (room := action_room(match[2])):
+            return [VoiceAction(tool="adjust_volume", room=room, delta=sign * min(50, int(match[1] or 10)))]
+    if (match := _VOLUME_SET.fullmatch(cmd)) and (room := action_room(match[2])):
+        return [VoiceAction(tool="set_volume", room=room, volume=min(100, int(match[1])))]
+    if (match := _VOLUME_ROOM_FIRST.fullmatch(cmd)) and (room := action_room(match[1])):
+        return [VoiceAction(tool="set_volume", room=room, volume=min(100, int(match[2])))]
+    return None
+
+
+_EMPTY_CATALOG = FavoriteCatalog((), {})
 
 def fallback_keyword_parse(command: str, settings: Settings, known_rooms: List[str]) -> List[VoiceAction]:
     """Deterministic word-boundary English/Hebrew fallback parser when Ollama is unavailable."""
@@ -678,7 +758,7 @@ def create_app(
         discovered = snapshot.devices if snapshot else ()
         known_rooms = sorted(set(cfg.speaker_ips) | set(discovered) | {cfg.default_room})
 
-        fast_actions = _fast_path_parse(cmd_text, cfg, known_rooms)
+        fast_actions = _fast_path_parse(cmd_text, cfg, known_rooms, snapshot.catalog if snapshot else None)
         if fast_actions is not None:
             actions = fast_actions
             model_used = "fast-path"

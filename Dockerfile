@@ -10,7 +10,7 @@ RUN adduser --disabled-password --gecos "" appuser
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY --chown=appuser:appuser config.py models.py sonos_service.py workflows.py server.py agent.py scenes.json ./
+COPY --chown=appuser:appuser config.py media_resolver.py models.py sonos_service.py workflows.py server.py agent.py scenes.json ./
 
 USER appuser
 

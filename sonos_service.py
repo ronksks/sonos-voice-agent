@@ -20,6 +20,7 @@ from soco.exceptions import NotSupportedException, SoCoException, SoCoSlaveExcep
 from soco.plugins.sharelink import ShareLinkPlugin
 
 from config import Settings, load_settings, normalize_room_name
+from media_resolver import FavoriteCatalog
 from models import (
     ActionResult,
     FavoriteItem,
@@ -187,10 +188,11 @@ class HouseholdSnapshot:
     room_names: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
     favorites: tuple[Any, ...] = ()
+    catalog: FavoriteCatalog = field(default_factory=lambda: FavoriteCatalog((), {}))
 
     @property
     def favorite_titles(self) -> tuple[str, ...]:
-        return tuple(str(item.title) for item in self.favorites if getattr(item, "title", None))
+        return self.catalog.titles
 
 
 class SpeakerRegistry:
@@ -489,6 +491,10 @@ class SonosService:
                 room_names=MappingProxyType(room_names),
                 groups=tuple((coordinator, tuple(members)) for coordinator, members in sorted(groups.items())),
                 favorites=favorites,
+                catalog=FavoriteCatalog(
+                    (str(item.title) for item in favorites if getattr(item, "title", None)),
+                    self.settings.favorite_aliases,
+                ),
             )
             self._household_snapshot = snapshot
             return snapshot
